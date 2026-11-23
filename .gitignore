@@ -5,3 +5,4 @@ attended_keys.json
 *.log
 *.tmp
 .agents/
+graphify-out/
