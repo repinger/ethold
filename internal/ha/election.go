@@ -23,6 +23,24 @@ type ElectorConfig struct {
 	OnDemote          func()
 }
 
+// ElectorStatus represents a snapshot of the HA elector runtime state.
+type ElectorStatus struct {
+	Enabled           bool
+	Role              Role
+	Priority          int
+	Bind              string
+	Peer              string
+	HeartbeatInterval time.Duration
+	FailoverTimeout   time.Duration
+	LastPeerHeartbeat time.Time
+	PeerRole          Role
+	PeerPriority      int
+	PeerStateHash     uint64
+	LocalStateHash    uint64
+	StateSynced       bool
+	PeerActive        bool
+}
+
 // Elector manages the active-standby election state machine and heartbeat transport.
 type Elector struct {
 	cfg ElectorConfig
@@ -31,6 +49,10 @@ type Elector struct {
 
 	mu                  sync.Mutex
 	lastLeaderHeartbeat time.Time
+	lastPeerHeartbeat   time.Time
+	peerRole            Role
+	peerPriority        int
+	peerStateHash       uint64
 	conn                *net.UDPConn
 	peerAddr            *net.UDPAddr
 	closeOnce           sync.Once
@@ -68,6 +90,41 @@ func (e *Elector) Role() Role {
 // IsLeader reports whether the current node is the active leader.
 func (e *Elector) IsLeader() bool {
 	return e.Role() == RoleLeader
+}
+
+// Status returns a point-in-time snapshot of the HA elector state.
+func (e *Elector) Status() ElectorStatus {
+	if e == nil {
+		return ElectorStatus{}
+	}
+
+	var localHash uint64
+	if e.cfg.StateHashFunc != nil {
+		localHash = e.cfg.StateHashFunc()
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	peerActive := !e.lastPeerHeartbeat.IsZero() && time.Since(e.lastPeerHeartbeat) <= e.cfg.FailoverTimeout
+	stateSynced := peerActive && e.peerStateHash != 0 && localHash == e.peerStateHash
+
+	return ElectorStatus{
+		Enabled:           true,
+		Role:              e.Role(),
+		Priority:          e.cfg.Priority,
+		Bind:              e.cfg.Bind,
+		Peer:              e.cfg.Peer,
+		HeartbeatInterval: e.cfg.HeartbeatInterval,
+		FailoverTimeout:   e.cfg.FailoverTimeout,
+		LastPeerHeartbeat: e.lastPeerHeartbeat,
+		PeerRole:          e.peerRole,
+		PeerPriority:      e.peerPriority,
+		PeerStateHash:     e.peerStateHash,
+		LocalStateHash:    localHash,
+		StateSynced:       stateSynced,
+		PeerActive:        peerActive,
+	}
 }
 
 func (e *Elector) isWinner(peerPriority int, peerAddr string) bool {
@@ -169,6 +226,17 @@ func (e *Elector) handleIncomingHeartbeat(data []byte, fromAddr string) {
 		return
 	}
 
+	now := time.Now()
+	e.mu.Lock()
+	e.lastPeerHeartbeat = now
+	e.peerRole = frame.Role
+	e.peerPriority = int(frame.Priority)
+	e.peerStateHash = frame.StateHash
+	if frame.Role == RoleLeader {
+		e.lastLeaderHeartbeat = now
+	}
+	e.mu.Unlock()
+
 	currentRole := e.Role()
 	peerRole := frame.Role
 
@@ -178,9 +246,6 @@ func (e *Elector) handleIncomingHeartbeat(data []byte, fromAddr string) {
 			if !e.isWinner(int(frame.Priority), fromAddr) {
 				slog.Warn("Split-brain detected: peer has higher election priority, self-demoting to standby",
 					"my_priority", e.cfg.Priority, "peer_priority", frame.Priority)
-				e.mu.Lock()
-				e.lastLeaderHeartbeat = time.Now()
-				e.mu.Unlock()
 				e.transitionTo(RoleStandby)
 				return
 			}
@@ -188,10 +253,6 @@ func (e *Elector) handleIncomingHeartbeat(data []byte, fromAddr string) {
 		}
 
 		// Peer is active leader, stay standby
-		e.mu.Lock()
-		e.lastLeaderHeartbeat = time.Now()
-		e.mu.Unlock()
-
 		if e.cfg.StateHashFunc != nil && frame.StateHash != 0 {
 			myHash := e.cfg.StateHashFunc()
 			if myHash != 0 && myHash != frame.StateHash {

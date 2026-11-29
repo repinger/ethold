@@ -384,6 +384,151 @@ func TestSplitBrainConvergence(t *testing.T) {
 	}
 }
 
+func TestElector_Status(t *testing.T) {
+	t.Run("nil elector returns disabled status", func(t *testing.T) {
+		var nilElector *Elector
+		st := nilElector.Status()
+		if st.Enabled {
+			t.Errorf("expected Enabled false for nil elector, got true")
+		}
+	})
+
+	t.Run("initial state before peer connection", func(t *testing.T) {
+		e := NewElector(ElectorConfig{
+			Peer:              "127.0.0.1:7401",
+			Bind:              ":7400",
+			Priority:          0,
+			HeartbeatInterval: 1 * time.Second,
+			FailoverTimeout:   3 * time.Second,
+			StateHashFunc: func() uint64 {
+				return 0x1111222233334444
+			},
+		})
+
+		st := e.Status()
+		if !st.Enabled {
+			t.Errorf("expected Enabled true")
+		}
+		if st.Role != RoleStandby {
+			t.Errorf("expected Role Standby, got %v", st.Role)
+		}
+		if st.Priority != 0 {
+			t.Errorf("expected Priority 0, got %d", st.Priority)
+		}
+		if st.Peer != "127.0.0.1:7401" {
+			t.Errorf("expected Peer 127.0.0.1:7401, got %s", st.Peer)
+		}
+		if !st.LastPeerHeartbeat.IsZero() {
+			t.Errorf("expected zero LastPeerHeartbeat initially")
+		}
+		if st.PeerActive {
+			t.Errorf("expected PeerActive false initially")
+		}
+		if st.StateSynced {
+			t.Errorf("expected StateSynced false initially")
+		}
+		if st.LocalStateHash != 0x1111222233334444 {
+			t.Errorf("expected LocalStateHash 0x1111222233334444, got 0x%x", st.LocalStateHash)
+		}
+	})
+
+	t.Run("updates after receiving peer heartbeat", func(t *testing.T) {
+		secret := "status-test-secret"
+		localHash := uint64(0xABCDEF0123456789)
+		e := NewElector(ElectorConfig{
+			Peer:            "127.0.0.1:7401",
+			Bind:            ":7400",
+			Secret:          secret,
+			Priority:        0,
+			FailoverTimeout: 2 * time.Second,
+			StateHashFunc: func() uint64 {
+				return localHash
+			},
+		})
+
+		// Send standby heartbeat matching local hash
+		frame := HeartbeatFrame{
+			Magic:     [4]byte{'E', 'T', 'H', 'D'},
+			EpochNs:   uint64(time.Now().UnixNano()),
+			Role:      RoleStandby,
+			Priority:  1,
+			StateHash: 0xABCDEF0123456789,
+		}
+		data := frame.Encode(secret)
+		e.handleIncomingHeartbeat(data, "127.0.0.1:7401")
+
+		st := e.Status()
+		if st.LastPeerHeartbeat.IsZero() {
+			t.Errorf("expected LastPeerHeartbeat to be recorded")
+		}
+		if !st.PeerActive {
+			t.Errorf("expected PeerActive true after heartbeat")
+		}
+		if st.PeerRole != RoleStandby {
+			t.Errorf("expected PeerRole Standby, got %v", st.PeerRole)
+		}
+		if st.PeerPriority != 1 {
+			t.Errorf("expected PeerPriority 1, got %d", st.PeerPriority)
+		}
+		if st.PeerStateHash != 0xABCDEF0123456789 {
+			t.Errorf("expected PeerStateHash 0xABCDEF0123456789, got 0x%x", st.PeerStateHash)
+		}
+		if !st.StateSynced {
+			t.Errorf("expected StateSynced true when hashes match")
+		}
+
+		// Now send heartbeat with diverging state hash
+		frame.StateHash = 0x9999999999999999
+		dataDiverged := frame.Encode(secret)
+		e.handleIncomingHeartbeat(dataDiverged, "127.0.0.1:7401")
+
+		stDiverged := e.Status()
+		if stDiverged.StateSynced {
+			t.Errorf("expected StateSynced false when hashes diverge")
+		}
+		if stDiverged.PeerStateHash != 0x9999999999999999 {
+			t.Errorf("expected PeerStateHash 0x9999999999999999, got 0x%x", stDiverged.PeerStateHash)
+		}
+	})
+
+	t.Run("peer becomes inactive after failover timeout silence", func(t *testing.T) {
+		secret := "silence-secret"
+		e := NewElector(ElectorConfig{
+			Peer:            "127.0.0.1:7401",
+			Bind:            ":7400",
+			Secret:          secret,
+			Priority:        0,
+			FailoverTimeout: 100 * time.Millisecond,
+		})
+
+		frame := HeartbeatFrame{
+			Magic:     [4]byte{'E', 'T', 'H', 'D'},
+			EpochNs:   uint64(time.Now().UnixNano()),
+			Role:      RoleStandby,
+			Priority:  1,
+			StateHash: 0x1234,
+		}
+		data := frame.Encode(secret)
+		e.handleIncomingHeartbeat(data, "127.0.0.1:7401")
+
+		st := e.Status()
+		if !st.PeerActive {
+			t.Fatalf("expected PeerActive true initially")
+		}
+
+		// Wait for timeout to elapse
+		time.Sleep(150 * time.Millisecond)
+
+		stExpired := e.Status()
+		if stExpired.PeerActive {
+			t.Errorf("expected PeerActive false after silence exceeding FailoverTimeout")
+		}
+		if stExpired.StateSynced {
+			t.Errorf("expected StateSynced false when peer is inactive")
+		}
+	})
+}
+
 func BenchmarkHeartbeatEncode(b *testing.B) {
 	frame := HeartbeatFrame{
 		Magic:     [4]byte{'E', 'T', 'H', 'D'},
