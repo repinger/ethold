@@ -22,6 +22,12 @@ type Config struct {
 	InsecureAllowExpiredCert bool
 	StateRetentionDays       int
 	NotifPollInterval        time.Duration
+	HAPeer                   string
+	HABind                   string
+	HASecret                 string
+	HAPriority               int
+	HAHeartbeatInterval      time.Duration
+	HAFailoverTimeout        time.Duration
 }
 
 // DefaultRetentionDays is the default duration for state record retention (approx 1 semester).
@@ -29,6 +35,15 @@ const DefaultRetentionDays = 90
 
 // DefaultNotifPollInterval is the default duration between notification polling cycles.
 const DefaultNotifPollInterval = 60 * time.Second
+
+// DefaultHABind is the default local address for the HA heartbeat listener.
+const DefaultHABind = ":7400"
+
+// DefaultHAHeartbeatInterval is the default interval between HA heartbeat transmissions.
+const DefaultHAHeartbeatInterval = 2 * time.Second
+
+// DefaultHAFailoverTimeout is the default duration of missed heartbeats before failover.
+const DefaultHAFailoverTimeout = 6 * time.Second
 
 func parseBool(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
@@ -75,6 +90,17 @@ func resolveValue(override, key string, fileEnv map[string]string) string {
 func parseInt64(s string) int64 {
 	v, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	return v
+}
+
+func resolveValueWithDefault(override, key string, fileEnv map[string]string, defaultVal string) string {
+	if override != "" {
+		return override
+	}
+	val := resolveValue("", key, fileEnv)
+	if val == "" {
+		return defaultVal
+	}
+	return val
 }
 
 func resolveInt(override int, key string, fileEnv map[string]string, defaultVal int) int {
@@ -149,6 +175,12 @@ func LoadConfig(path string, overrides ...Config) (*Config, error) {
 		InsecureAllowExpiredCert: override.InsecureAllowExpiredCert || parseBool(resolveValue("", "ETHOL_INSECURE_ALLOW_EXPIRED_CERT", env)),
 		StateRetentionDays:       resolveInt(override.StateRetentionDays, "ETHOL_STATE_RETENTION_DAYS", env, DefaultRetentionDays),
 		NotifPollInterval:        resolveDuration(override.NotifPollInterval, "ETHOL_NOTIF_POLL_INTERVAL", env, DefaultNotifPollInterval),
+		HAPeer:                   resolveValue(override.HAPeer, "ETHOL_HA_PEER", env),
+		HABind:                   resolveValueWithDefault(override.HABind, "ETHOL_HA_BIND", env, DefaultHABind),
+		HASecret:                 resolveValue(override.HASecret, "ETHOL_HA_SECRET", env),
+		HAPriority:               resolveInt(override.HAPriority, "ETHOL_HA_PRIORITY", env, 0),
+		HAHeartbeatInterval:      resolveDuration(override.HAHeartbeatInterval, "ETHOL_HA_HEARTBEAT_INTERVAL", env, DefaultHAHeartbeatInterval),
+		HAFailoverTimeout:        resolveDuration(override.HAFailoverTimeout, "ETHOL_HA_FAILOVER_TIMEOUT", env, DefaultHAFailoverTimeout),
 	}
 
 	if cfg.Username == "" || cfg.Password == "" {

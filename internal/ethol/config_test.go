@@ -246,6 +246,102 @@ func TestLoadConfigNotifPollInterval(t *testing.T) {
 	}
 }
 
+func TestLoadConfigHA(t *testing.T) {
+	t.Run("defaults when HA is not configured", func(t *testing.T) {
+		t.Setenv("ETHOL_EMAIL", "dummy")
+		t.Setenv("ETHOL_PASSWORD", "dummy")
+		cfg, err := LoadConfig("")
+		if err != nil {
+			t.Fatalf("LoadConfig unexpected error: %v", err)
+		}
+		if cfg.HAPeer != "" {
+			t.Errorf("expected empty HAPeer, got %s", cfg.HAPeer)
+		}
+		if cfg.HABind != DefaultHABind {
+			t.Errorf("expected default HABind %s, got %s", DefaultHABind, cfg.HABind)
+		}
+		if cfg.HAHeartbeatInterval != DefaultHAHeartbeatInterval {
+			t.Errorf("expected default HAHeartbeatInterval %v, got %v", DefaultHAHeartbeatInterval, cfg.HAHeartbeatInterval)
+		}
+		if cfg.HAFailoverTimeout != DefaultHAFailoverTimeout {
+			t.Errorf("expected default HAFailoverTimeout %v, got %v", DefaultHAFailoverTimeout, cfg.HAFailoverTimeout)
+		}
+		if cfg.HAPriority != 0 {
+			t.Errorf("expected default HAPriority 0, got %d", cfg.HAPriority)
+		}
+	})
+
+	t.Run("loaded from env", func(t *testing.T) {
+		t.Setenv("ETHOL_EMAIL", "dummy")
+		t.Setenv("ETHOL_PASSWORD", "dummy")
+		t.Setenv("ETHOL_HA_PEER", "192.168.1.2:7400")
+		t.Setenv("ETHOL_HA_BIND", ":7401")
+		t.Setenv("ETHOL_HA_SECRET", "my-secret")
+		t.Setenv("ETHOL_HA_PRIORITY", "2")
+		t.Setenv("ETHOL_HA_HEARTBEAT_INTERVAL", "1s")
+		t.Setenv("ETHOL_HA_FAILOVER_TIMEOUT", "4s")
+
+		cfg, err := LoadConfig("")
+		if err != nil {
+			t.Fatalf("LoadConfig unexpected error: %v", err)
+		}
+		if cfg.HAPeer != "192.168.1.2:7400" {
+			t.Errorf("expected HAPeer '192.168.1.2:7400', got %s", cfg.HAPeer)
+		}
+		if cfg.HABind != ":7401" {
+			t.Errorf("expected HABind ':7401', got %s", cfg.HABind)
+		}
+		if cfg.HASecret != "my-secret" {
+			t.Errorf("expected HASecret 'my-secret', got %s", cfg.HASecret)
+		}
+		if cfg.HAPriority != 2 {
+			t.Errorf("expected HAPriority 2, got %d", cfg.HAPriority)
+		}
+		if cfg.HAHeartbeatInterval != 1*time.Second {
+			t.Errorf("expected HAHeartbeatInterval 1s, got %v", cfg.HAHeartbeatInterval)
+		}
+		if cfg.HAFailoverTimeout != 4*time.Second {
+			t.Errorf("expected HAFailoverTimeout 4s, got %v", cfg.HAFailoverTimeout)
+		}
+	})
+
+	t.Run("overridden by struct override", func(t *testing.T) {
+		t.Setenv("ETHOL_EMAIL", "dummy")
+		t.Setenv("ETHOL_PASSWORD", "dummy")
+		t.Setenv("ETHOL_HA_PEER", "192.168.1.2:7400")
+
+		cfg, err := LoadConfig("", Config{
+			HAPeer:              "10.0.0.1:7400",
+			HABind:              ":8888",
+			HASecret:            "override-secret",
+			HAPriority:          5,
+			HAHeartbeatInterval: 3 * time.Second,
+			HAFailoverTimeout:   10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig unexpected error: %v", err)
+		}
+		if cfg.HAPeer != "10.0.0.1:7400" {
+			t.Errorf("expected override HAPeer '10.0.0.1:7400', got %s", cfg.HAPeer)
+		}
+		if cfg.HABind != ":8888" {
+			t.Errorf("expected override HABind ':8888', got %s", cfg.HABind)
+		}
+		if cfg.HASecret != "override-secret" {
+			t.Errorf("expected override HASecret 'override-secret', got %s", cfg.HASecret)
+		}
+		if cfg.HAPriority != 5 {
+			t.Errorf("expected override HAPriority 5, got %d", cfg.HAPriority)
+		}
+		if cfg.HAHeartbeatInterval != 3*time.Second {
+			t.Errorf("expected override HAHeartbeatInterval 3s, got %v", cfg.HAHeartbeatInterval)
+		}
+		if cfg.HAFailoverTimeout != 10*time.Second {
+			t.Errorf("expected override HAFailoverTimeout 10s, got %v", cfg.HAFailoverTimeout)
+		}
+	})
+}
+
 func TestLoadConfig_TooManyOverrides(t *testing.T) {
 	_, err := LoadConfig("", Config{}, Config{})
 	if err == nil {
