@@ -2163,6 +2163,55 @@ func TestTelegramNotifier_StartCommandPoller_ShutdownWait(t *testing.T) {
 	}
 }
 
+func TestTelegramNotifier_PollOnce_Conflict409(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"ok":false,"error_code":409,"description":"Conflict: terminated by other getUpdates req"}`))
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn := NewTelegramNotifier(client, server.URL, "token", "123")
+
+	_, pollErr := tn.PollOnce(t.Context(), 0, func(_ context.Context, cmd string) string { return "" })
+	if pollErr == nil {
+		t.Fatal("expected error on 409 response")
+	}
+	if !errors.Is(pollErr, errPollConflict) {
+		t.Errorf("expected errPollConflict, got: %v", pollErr)
+	}
+}
+
+func TestTelegramNotifier_StartCommandPoller_Conflict409_DebugLog(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"ok":false,"error_code":409,"description":"Conflict"}`))
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn := NewTelegramNotifier(client, server.URL, "token", "123")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	tn.StartCommandPoller(ctx, func(_ context.Context, cmd string) string { return "" })
+
+	if c := calls.Load(); c == 0 {
+		t.Error("expected at least one poll attempt")
+	}
+}
+
 func BenchmarkTelegram_SplitMessage(b *testing.B) {
 	var sb strings.Builder
 	for i := 0; i < 200; i++ {

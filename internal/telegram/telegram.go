@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -15,6 +16,10 @@ import (
 	"sync"
 	"time"
 )
+
+// errPollConflict is returned when Telegram responds with HTTP 409,
+// indicating another bot instance is already long-polling.
+var errPollConflict = errors.New("telegram: poll conflict (another instance polling)")
 
 var wibZone = time.FixedZone("WIB", 7*3600)
 
@@ -944,6 +949,9 @@ func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		errText := strings.TrimSpace(string(respBody))
+		if resp.StatusCode == http.StatusConflict {
+			return offset, errPollConflict
+		}
 		if errText != "" {
 			return offset, tn.sanitizeError(fmt.Errorf("getUpdates http %d: %s", resp.StatusCode, errText))
 		}
@@ -1246,6 +1254,18 @@ func (tn *TelegramNotifier) StartCommandPoller(ctx context.Context, handler func
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if errors.Is(err, errPollConflict) {
+				slog.Debug("Telegram poll conflict, another instance is polling")
+				backoff := calculateJitter(5*time.Second, 0.30)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				continue
 			}
 			slog.Warn("Telegram poller error", "error", err)
 			backoff := calculateJitter(3*time.Second, 0.30)
