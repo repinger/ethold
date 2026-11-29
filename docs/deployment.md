@@ -70,3 +70,32 @@ Run directly with flags or environment variables:
 ```bash
 ./ethold --config .env --state attended_keys.json
 ```
+
+---
+
+## Active-Standby High Availability Deployment
+
+To run two redundant instances on separate hosts across a network or cloud environments:
+
+### Node 1 (Primary / Lower Priority)
+```bash
+./ethold \
+  --config .env \
+  --ha-peer 192.168.1.2:7400 \
+  --ha-bind :7400 \
+  --ha-secret "your-shared-cluster-secret" \
+  --ha-priority 0
+```
+
+### Node 2 (Secondary / Standby)
+```bash
+./ethold \
+  --config .env \
+  --ha-peer 192.168.1.1:7400 \
+  --ha-bind :7400 \
+  --ha-secret "your-shared-cluster-secret" \
+  --ha-priority 1
+```
+
+Both instances use identical student credentials. Node 1 assumes initial leadership while Node 2 stands by. If Node 1 fails or stops sending heartbeats for 6 seconds, Node 2 promotes itself to leader, logs in to CAS, and resumes attendance scanning.
+

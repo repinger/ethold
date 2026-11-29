@@ -7,6 +7,7 @@ This document describes the software design and runtime behavior of the system.
 The system is a single binary written in Go.
 The codebase is organized into three focused packages:
 - `internal/ethol`: Domain client for ETHOL & CAS SSO (authentication, courses, presence engine, academic manager, scheduler, and HTTP transport).
+- `internal/ha`: Self-contained Active-Standby leader election and UDP heartbeat transport.
 - `internal/telegram`: Telegram Bot API client, rate limiting, long-polling, and inline keyboards.
 - `internal/daemon`: Scanner loop, worker pool, attendance state persistence, and Telegram command dispatcher.
 The program runs as a long-lived service or as a single-scan command.
@@ -108,3 +109,25 @@ The software uses standard Go concurrency primitives:
   - `sync.RWMutex` guards cached data in `CourseManager` and `AcademicManager`.
   - `sync.Mutex` guards login calls and file write operations.
   - `atomic.Bool` stores the pause state of the scanner.
+
+## High Availability (Active-Standby)
+
+Ethold supports self-contained, two-node active-standby failover coordinated via UDP unicast heartbeats without any external dependency or shared database.
+
+```
++-------------------+                          +-------------------+
+| Node 1 (Leader)   |    UDP Heartbeats (2s)   | Node 2 (Standby)  |
+|                   | -----------------------> |                   |
+| - Scan loop active|                          | - Scan loop paused|
+| - Bot poller on   | <----------------------- | - Bot poller off  |
+| - CAS session open|                          | - CAS deferred    |
++-------------------+                          +-------------------+
+```
+
+### Lifecycle and Transitions
+- **Leader:** Sends heartbeats every 2 seconds (`--ha-heartbeat-interval`). Unpauses the scanner, establishes the CAS SSO session, and starts the Telegram command and notification pollers.
+- **Standby:** Sends heartbeats every 2 seconds and monitors the leader's pulse. Pauses the scan loop and defers CAS authentication until promotion to prevent session conflicts.
+- **Failover:** If the leader misses heartbeats for 6 seconds (`--ha-failover-timeout`), the standby self-promotes to leader, logs in to CAS, loads local attendance state, and unpauses scanning.
+- **Recovery:** A recovering leader that discovers the peer is already active leader immediately transitions to standby without interrupting the active instance.
+- **Split-Brain Resolution:** If a network partition causes both nodes to assume leadership, both nodes exchange heartbeats once connectivity recovers. The node with higher numerical priority (or lexicographically higher bind address) self-demotes to standby within one heartbeat interval. Any duplicate presence submissions during the partition return `ErrAlreadyAttended`, which is safely ignored.
+

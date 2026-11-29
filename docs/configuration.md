@@ -40,6 +40,12 @@ The table below lists all supported environment variables:
 | `ETHOL_STATE_RETENTION_DAYS` | No       | `90`    | Retention window in days for state records (0 disables auto-pruning).                           |
 | `ETHOL_NOTIF_POLL_INTERVAL`  | No       | `60s`   | Interval for academic notification polling (Go duration, e.g. `60s`, `2m`).                     |
 | `ETHOL_INSECURE_ALLOW_EXPIRED_CERT` | No | `false` | Allows expired HTTPS certificates for `*.pens.ac.id` while still verifying CA chain and hostname (`true`, `1`, `yes`). |
+| `ETHOL_HA_PEER`             | No       | None    | Remote peer address (`host:port`) for HA heartbeat exchange. When empty, HA mode is disabled.   |
+| `ETHOL_HA_BIND`             | No       | `:7400` | Local UDP bind address for HA heartbeat listener.                                               |
+| `ETHOL_HA_SECRET`           | No       | None    | Shared secret for authenticating UDP heartbeat frames via HMAC-SHA256.                          |
+| `ETHOL_HA_PRIORITY`         | No       | `0`     | Election priority for HA failover (lower value wins). Tiebreaker: lexicographical bind address. |
+| `ETHOL_HA_HEARTBEAT_INTERVAL` | No     | `2s`    | Interval between outgoing UDP heartbeats (Go duration, e.g. `2s`).                              |
+| `ETHOL_HA_FAILOVER_TIMEOUT` | No       | `6s`    | Heartbeat silence duration on standby before promoting to leader (Go duration, e.g. `6s`).     |
 | `LOG_LEVEL`                 | No       | `info` (release) / `debug` (dev) | Log verbosity level: `debug`, `info`, `warn`, or `error`.                                      |
 
 > **Note:** Both `ETHOL_EMAIL` and `ETHOL_PASSWORD` are required (via flag, system env, or file).
@@ -83,6 +89,12 @@ You can control the application using command line flags:
 | `--concurrency`      | `4`                  | Number of worker goroutines for course checks.                        |
 | `--notif-poll-interval`         | `60s`                | Notification poll interval (0 uses config/default).                   |
 | `--insecure-allow-expired-cert` | `false`              | Allow expired HTTPS certificates for `*.pens.ac.id`.                  |
+| `--ha-peer`                     | None                 | Peer address `host:port` for heartbeat exchange.                      |
+| `--ha-bind`                     | `:7400`              | Local bind address for heartbeat listener.                            |
+| `--ha-secret`                   | None                 | Shared secret for heartbeat HMAC authentication.                      |
+| `--ha-priority`                 | `0`                  | Election priority (lower wins).                                       |
+| `--ha-heartbeat-interval`       | `2s`                 | Heartbeat send interval.                                              |
+| `--ha-failover-timeout`         | `6s`                 | Duration of missed heartbeats before standby promotes to leader.      |
 | `--version`          | `false`              | Print program version and exit.                                       |
 
 ### Example Flag Commands

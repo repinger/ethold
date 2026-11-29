@@ -10,6 +10,8 @@ This document describes each module across the `internal/ethol`, `internal/teleg
 | `internal/daemon` | `commands.go` | Routes and formats Telegram bot commands. |
 | `internal/daemon` | `debug.go` | Handles the `/debug` Telegram command, reporting runtime diagnostics. |
 | `internal/daemon` | `state.go` | Persists attendance keys and records to disk atomically. |
+| `internal/ha` | `election.go` | Manages role state machine, promotion/demotion triggers, and tiebreaking. |
+| `internal/ha` | `heartbeat.go` | Fixed-size binary heartbeat encode/decode and HMAC-SHA256 authentication. |
 | `internal/telegram` | `telegram.go` | Sends messages and polls updates using the Telegram Bot API. |
 | `internal/ethol` | `config.go` | Reads and parses `.env` files. |
 | `internal/ethol` | `client.go` | Creates HTTP clients with browser fingerprints and cookie jars. |
