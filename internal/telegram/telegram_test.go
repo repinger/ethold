@@ -675,6 +675,112 @@ func TestTelegramNotifier_NotifyStartup(t *testing.T) {
 		if !strings.Contains(sentPayload.Text, "dev") {
 			t.Errorf("expected default dev version, got: %s", sentPayload.Text)
 		}
+		if !strings.Contains(sentPayload.Text, "High Availability:</b> Nonaktif (Standalone)") {
+			t.Errorf("expected standalone HA line, got: %s", sentPayload.Text)
+		}
+	})
+
+	t.Run("ha disabled explicitly", func(t *testing.T) {
+		err = tn.NotifyStartup(context.Background(), StartupInfo{
+			Version:      "v1.0.0",
+			AutoPresence: false,
+			HA:           &HAStartupInfo{Enabled: false},
+		})
+		if err != nil {
+			t.Fatalf("NotifyStartup failed: %v", err)
+		}
+		if !strings.Contains(sentPayload.Text, "🛡️ <b>High Availability:</b> Nonaktif (Standalone)") {
+			t.Errorf("expected standalone HA line, got: %s", sentPayload.Text)
+		}
+	})
+
+	t.Run("ha active with peer connected and synced state", func(t *testing.T) {
+		err = tn.NotifyStartup(context.Background(), StartupInfo{
+			Version:      "v1.0.0",
+			AutoPresence: true,
+			WorkerCount:  4,
+			HA: &HAStartupInfo{
+				Enabled:          true,
+				Role:             "LEADER",
+				Priority:         0,
+				Peer:             "192.168.1.2:7400",
+				PeerActive:       true,
+				PeerRole:         "STANDBY",
+				PeerPriority:     1,
+				LastHeartbeatAge: 2 * time.Second,
+				LocalStateHash:   0x1234567890ABCDEF,
+				PeerStateHash:    0x1234567890ABCDEF,
+				StateSynced:      true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NotifyStartup failed: %v", err)
+		}
+		if !strings.Contains(sentPayload.Text, "🛡️ <b>High Availability:</b> Aktif") {
+			t.Errorf("expected HA aktif header, got: %s", sentPayload.Text)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Peran:</b> Leader (Prioritas: 0)") {
+			t.Errorf("expected peran leader, got: %s", sentPayload.Text)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Peer:</b> 192.168.1.2:7400 (Standby, Prio 1, 2s lalu)") {
+			t.Errorf("expected peer connected detail, got: %s", sentPayload.Text)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Sinkronisasi Data:</b> Sinkron (Hash: 0x1234567890abcdef)") {
+			t.Errorf("expected state synced detail, got: %s", sentPayload.Text)
+		}
+	})
+
+	t.Run("ha active waiting for peer heartbeat", func(t *testing.T) {
+		err = tn.NotifyStartup(context.Background(), StartupInfo{
+			Version:      "v1.0.0",
+			AutoPresence: true,
+			HA: &HAStartupInfo{
+				Enabled:        true,
+				Role:           "Leader",
+				Priority:       0,
+				Peer:           "192.168.1.2:7400",
+				PeerActive:     false,
+				LocalStateHash: 0x1234567890ABCDEF,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NotifyStartup failed: %v", err)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Peer:</b> 192.168.1.2:7400 (Menunggu heartbeat...)") {
+			t.Errorf("expected peer waiting detail, got: %s", sentPayload.Text)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Sinkronisasi Data:</b> 0x1234567890abcdef (Menunggu data peer)") {
+			t.Errorf("expected awaiting peer data detail, got: %s", sentPayload.Text)
+		}
+	})
+
+	t.Run("ha active with state mismatch detected", func(t *testing.T) {
+		err = tn.NotifyStartup(context.Background(), StartupInfo{
+			Version:      "v1.0.0",
+			AutoPresence: true,
+			HA: &HAStartupInfo{
+				Enabled:          true,
+				Role:             "Leader",
+				Priority:         0,
+				Peer:             "192.168.1.2:7400",
+				PeerActive:       true,
+				PeerRole:         "Standby",
+				PeerPriority:     1,
+				LastHeartbeatAge: 500 * time.Millisecond,
+				LocalStateHash:   0x1111111111111111,
+				PeerStateHash:    0x2222222222222222,
+				StateSynced:      false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NotifyStartup failed: %v", err)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Peer:</b> 192.168.1.2:7400 (Standby, Prio 1, 1s lalu)") {
+			t.Errorf("expected peer connected detail, got: %s", sentPayload.Text)
+		}
+		if !strings.Contains(sentPayload.Text, "• <b>Sinkronisasi Data:</b> ⚠️ Perbedaan terdeteksi (Lokal: 0x1111111111111111, Peer: 0x2222222222222222)") {
+			t.Errorf("expected divergence detail, got: %s", sentPayload.Text)
+		}
 	})
 
 	t.Run("notify starting and edit startup", func(t *testing.T) {

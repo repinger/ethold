@@ -558,6 +558,21 @@ type StartupUser struct {
 	NipNrp string
 }
 
+// HAStartupInfo holds High Availability runtime cluster details for Telegram notifications.
+type HAStartupInfo struct {
+	Enabled          bool
+	Role             string
+	Priority         int
+	Peer             string
+	PeerActive       bool
+	PeerRole         string
+	PeerPriority     int
+	LastHeartbeatAge time.Duration
+	LocalStateHash   uint64
+	PeerStateHash    uint64
+	StateSynced      bool
+}
+
 type StartupInfo struct {
 	Version       string
 	User          *StartupUser
@@ -568,6 +583,7 @@ type StartupInfo struct {
 	ScanInterval  time.Duration
 	InScanWindow  bool
 	EditMessageID int64
+	HA            *HAStartupInfo
 }
 
 func (tn *TelegramNotifier) NotifyStarting(ctx context.Context, info StartupInfo) (int64, error) {
@@ -646,6 +662,8 @@ func (tn *TelegramNotifier) NotifyStartup(ctx context.Context, info StartupInfo)
 		sb.WriteString(fmt.Sprintf("⚙️ <b>Mode:</b> Akademik Saja (Presensi Manual) %s\n", setupTag))
 	}
 
+	formatHAStartupSection(&sb, info.HA)
+
 	sb.WriteString("\n<i>Bot siap menerima perintah dan memantau aktivitas ETHOL.</i>")
 
 	c, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -662,6 +680,50 @@ func (tn *TelegramNotifier) NotifyStartup(ctx context.Context, info StartupInfo)
 		return sendErr
 	}
 	return nil
+}
+
+func formatHAStartupSection(sb *strings.Builder, ha *HAStartupInfo) {
+	if ha == nil || !ha.Enabled {
+		sb.WriteString("🛡️ <b>High Availability:</b> Nonaktif (Standalone)\n")
+		return
+	}
+
+	sb.WriteString("🛡️ <b>High Availability:</b> Aktif\n")
+	sb.WriteString(fmt.Sprintf("• <b>Peran:</b> %s (Prioritas: %d)\n", formatHARole(ha.Role), ha.Priority))
+	if ha.PeerActive {
+		age := ha.LastHeartbeatAge.Round(time.Second)
+		if age < time.Second {
+			age = time.Second
+		}
+		sb.WriteString(fmt.Sprintf("• <b>Peer:</b> %s (%s, Prio %d, %v lalu)\n",
+			ha.Peer, formatHARole(ha.PeerRole), ha.PeerPriority, age))
+	} else {
+		sb.WriteString(fmt.Sprintf("• <b>Peer:</b> %s (Menunggu heartbeat...)\n", ha.Peer))
+	}
+
+	if ha.PeerActive {
+		if ha.StateSynced {
+			sb.WriteString(fmt.Sprintf("• <b>Sinkronisasi Data:</b> Sinkron (Hash: 0x%016x)\n", ha.LocalStateHash))
+		} else {
+			sb.WriteString(fmt.Sprintf("• <b>Sinkronisasi Data:</b> ⚠️ Perbedaan terdeteksi (Lokal: 0x%016x, Peer: 0x%016x)\n", ha.LocalStateHash, ha.PeerStateHash))
+		}
+	} else {
+		sb.WriteString(fmt.Sprintf("• <b>Sinkronisasi Data:</b> 0x%016x (Menunggu data peer)\n", ha.LocalStateHash))
+	}
+}
+
+func formatHARole(role string) string {
+	switch strings.ToUpper(strings.TrimSpace(role)) {
+	case "LEADER":
+		return "Leader"
+	case "STANDBY":
+		return "Standby"
+	default:
+		if role == "" {
+			return "Unknown"
+		}
+		return role
+	}
 }
 
 type tgDeleteMessagesPayload struct {
