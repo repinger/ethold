@@ -8,7 +8,7 @@ Operating modes:
 - **Academic-Only Mode** (default): Disables scanning and submission loops. Provides interactive Telegram bot commands and notification polling only.
 
 ## Architecture & Data Flow
-The daemon is structured into three packages: `internal/ethol` (ETHOL domain client & scrapers), `internal/telegram` (Telegram Bot API wrapper), and `internal/daemon` (Scanner orchestrator & attendance state).
+The daemon is structured into four packages: `internal/ethol` (ETHOL domain client & scrapers), `internal/telegram` (Telegram Bot API wrapper), `internal/ha` (High Availability leader election & heartbeats), and `internal/daemon` (Scanner orchestrator & attendance state).
 
 ### Component Structure
 - **Entry Point (`cmd/ethold/main.go`)**: Parses CLI flags and `.env` configuration, binds OS signal cancellation, initializes service singletons, starts background workers, and executes single-pass or continuous scanning.
@@ -17,6 +17,7 @@ The daemon is structured into three packages: `internal/ethol` (ETHOL domain cli
 - **Presence Engine (`internal/ethol/presence.go`)**: Queries `/api/presensi/aktif-kuliah`, extracts session keys using `bytes.Buffer` pools, and sends attendance submissions to `/api/presensi/mahasiswa`.
 - **Scheduler & Planner (`internal/ethol/scheduler.go`)**: Hardcodes Western Indonesia Time (WIB, UTC+7). Calculates daily lecture scan windows with 15-minute lead and 20-minute trail buffers.
 - **Scanner Daemon (`internal/daemon/scanner.go`)**: Coordinates scan loops, worker pool concurrency, random submission jitter (2 to 10 seconds), and error recovery (session re-login on HTTP 401).
+- **High Availability Subsystem (`internal/ha/election.go`, `heartbeat.go`)**: Manages peer-to-peer UDP heartbeat transmission, active-standby leader election, split-brain resolution, and cluster status tracking (`ElectorStatus`).
 - **Academic Manager (`internal/ethol/academic.go`, `academic_*.go`)**: Manages generic in-memory caches (`cacheEntry[T]`) with TTL expiration for schedules, assignments, materials, announcements, exams, and attendance statistics.
 - **Telegram Interface (`internal/telegram/telegram.go`, `internal/daemon/commands.go`)**: Routes inbound bot updates, enforces token bucket rate limiting, separates notifications and commands by thread ID, and edits messages in place with `editMessageText`.
 - **State Storage (`internal/daemon/state.go`)**: Provides thread-safe, atomic JSON file persistence for attended lecture keys.
@@ -43,6 +44,7 @@ TelegramNotifier (delivers alert or updates message in topic thread)
 ## Key Directories
 - `cmd/ethold/`: Application entry point and build-tagged pprof listeners (`main.go`, `pprof_dev.go`, `pprof_release.go`).
 - `internal/ethol/`: Domain logic, CAS SSO auth, API clients, academic manager, and scheduler.
+- `internal/ha/`: High Availability (HA) active-standby leader election, UDP heartbeats, and cluster state tracking.
 - `internal/telegram/`: Telegram Bot API client, rate limiting, inline keyboards, and long-polling.
 - `internal/daemon/`: Scanner orchestrator daemon, attendance state manager, and Telegram command dispatcher.
 - `docs/`: Technical documentation covering architecture, component details, API reference, authentication, and deployment.
@@ -157,6 +159,8 @@ go run golang.org/x/tools/cmd/deadcode@latest -tags dev ./...
 - `internal/daemon/scanner.go`: Main daemon loop, worker pool management, and retry handling.
 - `internal/daemon/commands.go`: Telegram command routing, rate limiting, and response templates.
 - `internal/daemon/state.go`: Atomic JSON file persistence for attended keys.
+- `internal/ha/election.go`: Active-standby leader election state machine, heartbeat loops, and runtime cluster status.
+- `internal/ha/heartbeat.go`: Binary heartbeat wire protocol and HMAC-SHA256 authentication.
 - `.golangci.yml`: Strict linter configuration for CI and local verification.
 - `Dockerfile`: Multi-stage distroless build specifying `GOMEMLIMIT=48MiB`.
 

@@ -174,6 +174,8 @@ This file orchestrates scanning operations, concurrency, and daemon lifecycle.
 - `(s *Scanner) Status() ScannerStatus`: Returns a snapshot of current operational metrics.
 - `(s *Scanner) NotifyStarting(ctx context.Context, version string) error`: Sends an immediate "bot starting" notification to Telegram before CAS SSO authentication completes.
 - `(s *Scanner) NotifyStartup(ctx context.Context, version string) error`: Sends daemon startup notification with runtime parameters to Telegram, editing the initial starting notification in-place when available.
+- `(s *Scanner) SetHAStatusProvider(provider func() *telegram.HAStartupInfo)`: Registers a callback supplying runtime High Availability cluster information for startup and command reporting.
+- `(s *Scanner) HAStatus() *telegram.HAStartupInfo`: Returns a thread-safe snapshot of the current HA cluster status if a provider is configured.
 
 ---
 
@@ -286,6 +288,8 @@ This file interfaces with the Telegram Bot API.
 ### Key Types
 
 - `TelegramNotifier`: Manages outgoing alerts and incoming command updates.
+- `StartupInfo`: Holds runtime configuration, schedule parameters, and HA details for startup messages.
+- `HAStartupInfo`: Holds High Availability runtime cluster details (role, priority, peer reachability, state hashes, sync status) for Telegram notifications.
 
 ### Primary Functions
 
@@ -323,4 +327,29 @@ This file implements a custom `slog.Handler` formatting records for terminal rea
 ### Primary Functions
 
 - `NewPrettyHandler(w io.Writer, opts *PrettyHandlerOptions) *PrettyHandler`: Instantiates the CLI handler with auto-detected TTY and `NO_COLOR` support. ANSI colors are automatically suppressed when standard output is not a terminal (e.g. piped or Docker without `tty: true`).
+
+---
+
+## 13. High Availability (`election.go`, `heartbeat.go`)
+
+This package provides two-node active-standby failover and cluster health coordination using UDP unicast heartbeats.
+
+### Key Types
+
+- `Role`: Cluster node role (`RoleLeader`, `RoleStandby`, `RoleUnknown`).
+- `ElectorConfig`: Configuration specifying bind/peer addresses, cluster secret, priority, timeouts, hash function, and transition callbacks.
+- `Elector`: Active-standby state machine managing UDP heartbeats and failover timers.
+- `ElectorStatus`: Point-in-time snapshot of local and peer HA metrics, priority, heartbeat timestamps, and state synchronization status.
+- `HeartbeatFrame`: Binary heartbeat payload containing magic bytes, epoch nanoseconds, role, priority, attendance state hash, and HMAC-SHA256 signature.
+
+### Primary Functions
+
+- `NewElector(cfg ElectorConfig) *Elector`: Instantiates the elector with sensible defaults.
+- `(e *Elector) Run(ctx context.Context) error`: Starts the election lifecycle, heartbeat sender, receiver, and failover monitor loops.
+- `(e *Elector) Status() ElectorStatus`: Returns a thread-safe snapshot of current HA status, peer reachability, and state synchronization.
+- `(e *Elector) Role() Role`: Returns the current node role atomically.
+- `(e *Elector) IsLeader() bool`: Reports whether the current node is the active cluster leader.
+- `(e *Elector) Close() error`: Closes the underlying UDP connection and releases resources.
+- `(f *HeartbeatFrame) Encode(secret string) []byte`: Serializes the frame into signed binary data.
+- `DecodeHeartbeatFrame(data []byte, secret string) (HeartbeatFrame, error)`: Validates and unpacks incoming heartbeat frames.
 

@@ -131,3 +131,8 @@ Ethold supports self-contained, two-node active-standby failover coordinated via
 - **Recovery:** A recovering leader that discovers the peer is already active leader immediately transitions to standby without interrupting the active instance.
 - **Split-Brain Resolution:** If a network partition causes both nodes to assume leadership, both nodes exchange heartbeats once connectivity recovers. The node with higher numerical priority (or lexicographically higher bind address) self-demotes to standby within one heartbeat interval. Any duplicate presence submissions during the partition return `ErrAlreadyAttended`, which is safely ignored.
 
+### Runtime State Tracking & Telegram Reporting
+The `Elector` maintains a thread-safe snapshot (`Status()`) containing peer heartbeat timing, peer role, peer priority, local and peer attendance state hashes, and synchronization status. When the daemon starts or promotes to leader, Telegram notifications include:
+- **Standalone Mode:** Explicitly displays `🛡️ High Availability: Nonaktif (Standalone)` when HA is unconfigured.
+- **Active HA Cluster:** Displays local role and priority, peer reachability with last heartbeat age, and state synchronization status (`Sinkron`, `Perbedaan terdeteksi`, or `Menunggu data peer`).
+

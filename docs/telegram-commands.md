@@ -35,7 +35,7 @@ Additionally, all bot commands support human-friendly text aliases (with or with
   - Scan counts and success rates.
   - Last scan time and duration.
   - Paused state.
-  - Go runtime memory usage and goroutine count.
+  - High Availability status and peer role (when configured).
 
 #### `/debug`
 - **Description:** Returns full runtime diagnostics for troubleshooting.
@@ -44,6 +44,7 @@ Additionally, all bot commands support human-friendly text aliases (with or with
   - Memory statistics: heap allocation, GC cycle count.
   - Daemon configuration: worker count, min/max delay and stagger ranges, current scan mode, last scan timestamp.
   - Storage: state file path, recorded key count, course and academic cache entry counts.
+  - High Availability: cluster role, priority, peer reachability, last heartbeat age, local and peer state hashes, and synchronization flag (when configured).
   - CAS session: authenticated user name and NRP.
 
 #### `/pause`
