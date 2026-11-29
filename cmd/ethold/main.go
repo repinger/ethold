@@ -11,11 +11,13 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/repinger/ethold/internal/daemon"
 	"github.com/repinger/ethold/internal/ethol"
+	"github.com/repinger/ethold/internal/ha"
 	"github.com/repinger/ethold/internal/telegram"
 )
 
@@ -108,6 +110,12 @@ func run() error {
 	stateRetentionDays := flag.Int("state-retention-days", 0, "Days to retain presence state records (0 to use config default)")
 	notifPollInterval := flag.Duration("notif-poll-interval", 0, "Notification poll interval (e.g. 60s, 2m; 0 uses config default)")
 	insecureAllowExpiredCert := flag.Bool("insecure-allow-expired-cert", false, "Allow expired HTTPS certificates for *.pens.ac.id")
+	haPeer := flag.String("ha-peer", "", "Peer address host:port for heartbeat exchange")
+	haBind := flag.String("ha-bind", "", "Local bind address for heartbeat listener (default :7400)")
+	haSecret := flag.String("ha-secret", "", "Shared secret for heartbeat authentication")
+	haPriority := flag.Int("ha-priority", 0, "Election priority (lower wins)")
+	haHeartbeatInterval := flag.Duration("ha-heartbeat-interval", 0, "Heartbeat send interval (0 uses config default)")
+	haFailoverTimeout := flag.Duration("ha-failover-timeout", 0, "Failover timeout duration before promotion (0 uses config default)")
 	flag.Parse()
 
 	if *showVersion {
@@ -120,6 +128,13 @@ func run() error {
 	slog.SetDefault(slog.New(ethol.NewPrettyHandler(os.Stdout, &ethol.PrettyHandlerOptions{Level: logLevel})))
 	slog.Info("Starting ethold", "version", getVersion())
 
+	haPriorityVal := 0
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "ha-priority" {
+			haPriorityVal = *haPriority
+		}
+	})
+
 	cfg, err := ethol.LoadConfig(*configPath, ethol.Config{
 		Username:                 *username,
 		Password:                 *password,
@@ -129,6 +144,12 @@ func run() error {
 		TelegramNotifThreadID:    *telegramNotifThreadID,
 		InsecureAllowExpiredCert: *insecureAllowExpiredCert,
 		NotifPollInterval:        *notifPollInterval,
+		HAPeer:                   *haPeer,
+		HABind:                   *haBind,
+		HASecret:                 *haSecret,
+		HAPriority:               haPriorityVal,
+		HAHeartbeatInterval:      *haHeartbeatInterval,
+		HAFailoverTimeout:        *haFailoverTimeout,
 	})
 	if err != nil {
 		slog.Error("Failed to load configuration", "path", *configPath, "error", err)
@@ -175,32 +196,6 @@ func run() error {
 	}
 
 	scanner := daemon.NewScanner(auth, courses, presence, academic, state, notifier, *concurrency)
-	authReady := make(chan struct{})
-	scanner.SetAuthReady(authReady)
-
-	// Initial authentication with exponential backoff in background
-	// ponytail: fixed backoff params (5s base, 2m cap). upgrade path: make configurable via env if needed.
-	go func() {
-		delay := 5 * time.Second
-		const maxDelay = 2 * time.Minute
-		for attempt := 1; ; attempt++ {
-			_, loginErr := auth.Login(ctx)
-			if loginErr == nil {
-				close(authReady)
-				return
-			}
-			slog.Error("Initial CAS SSO login failed, retrying", "error", loginErr, "attempt", attempt, "retry_in", delay)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-			delay *= 2
-			if delay > maxDelay {
-				delay = maxDelay
-			}
-		}
-	}()
 
 	if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
 		if cfg.AutoPresence {
@@ -218,28 +213,192 @@ func run() error {
 				{{Text: "ℹ️ Status", Data: "/status"}, {Text: "❓ Bantuan", Data: "/help"}},
 			})
 		}
-		go notifier.StartCommandPoller(ctx, scanner.HandleTelegramCommand)
-		go func() {
-			select {
-			case <-ctx.Done():
-				return
-			case <-authReady:
+	}
+
+	// High availability active-standby coordinator
+	if cfg.HAPeer != "" {
+		var (
+			termMu     sync.Mutex
+			termCancel context.CancelFunc
+		)
+
+		onPromote := func() {
+			lCtx := func() context.Context {
+				termMu.Lock()
+				defer termMu.Unlock()
+				if termCancel != nil {
+					termCancel()
+				}
+				var c context.Context
+				c, termCancel = context.WithCancel(ctx)
+				return c
+			}()
+
+			go func(termCtx context.Context) {
+				slog.Info("HA: promoting instance to leader")
+				delay := 5 * time.Second
+				const maxDelay = 2 * time.Minute
+				for attempt := 1; ; attempt++ {
+					_, loginErr := auth.Login(termCtx)
+					if loginErr == nil {
+						slog.Info("HA: CAS SSO login succeeded on promotion")
+						break
+					}
+					slog.Error("HA: CAS SSO login failed on promotion, retrying", "error", loginErr, "attempt", attempt, "retry_in", delay)
+					select {
+					case <-termCtx.Done():
+						return
+					case <-time.After(delay):
+					}
+					delay *= 2
+					if delay > maxDelay {
+						delay = maxDelay
+					}
+				}
+
+				if state != nil {
+					if reloadErr := state.Reload(); reloadErr != nil {
+						slog.Warn("HA: failed to reload state file from disk", "error", reloadErr)
+					} else {
+						slog.Info("HA: reloaded state file on promotion", "count", state.Count())
+					}
+				}
+
+				if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
+					go notifier.StartCommandPoller(termCtx, scanner.HandleTelegramCommand)
+
+					go academic.StartNotificationPoller(termCtx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
+						title := "NOTIFIKASI TUGAS BARU"
+						upperKet := strings.ToUpper(ket)
+						if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
+							title = "PENGINGAT TUGAS"
+						}
+						_ = notifier.SendMessage(termCtx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+					}, func(kode, ket string) {
+						title := "NOTIFIKASI ETHOL"
+						if k := strings.TrimSpace(kode); k != "" {
+							title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
+						}
+						_ = notifier.SendMessage(termCtx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+					})
+
+					go func() {
+						if err := scanner.NotifyStartup(termCtx, getVersion()); err != nil {
+							slog.Warn("Failed to send Telegram startup notification on promotion", "error", err)
+						}
+					}()
+				}
+
+				scanner.SetPaused(false)
+				slog.Info("HA: promotion complete, scanner unpaused")
+			}(lCtx)
+		}
+
+		onDemote := func() {
+			termMu.Lock()
+			defer termMu.Unlock()
+			if termCancel != nil {
+				termCancel()
+				termCancel = nil
 			}
-			academic.StartNotificationPoller(ctx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
-				title := "NOTIFIKASI TUGAS BARU"
-				upperKet := strings.ToUpper(ket)
-				if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
-					title = "PENGINGAT TUGAS"
+
+			scanner.SetPaused(true)
+			slog.Info("HA: demoted to standby, scanner paused and pollers stopped")
+		}
+
+		elector := ha.NewElector(ha.ElectorConfig{
+			Peer:              cfg.HAPeer,
+			Bind:              cfg.HABind,
+			Secret:            cfg.HASecret,
+			Priority:          cfg.HAPriority,
+			HeartbeatInterval: cfg.HAHeartbeatInterval,
+			FailoverTimeout:   cfg.HAFailoverTimeout,
+			StateHashFunc: func() uint64 {
+				if state != nil {
+					return state.Hash()
 				}
-				_ = notifier.SendMessage(ctx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-			}, func(kode, ket string) {
-				title := "NOTIFIKASI ETHOL"
-				if k := strings.TrimSpace(kode); k != "" {
-					title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
-				}
-				_ = notifier.SendMessage(ctx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-			})
+				return 0
+			},
+			OnPromote: onPromote,
+			OnDemote:  onDemote,
+		})
+
+		scanner.SetLeaderGate(func() bool {
+			return elector.IsLeader()
+		})
+		scanner.SetPaused(true)
+
+		go func() {
+			if runErr := elector.Run(ctx); runErr != nil && ctx.Err() == nil {
+				slog.Error("HA elector error", "error", runErr)
+			}
 		}()
+	} else {
+		authReady := make(chan struct{})
+		scanner.SetAuthReady(authReady)
+
+		// Initial authentication with exponential backoff in background
+		// ponytail: fixed backoff params (5s base, 2m cap). upgrade path: make configurable via env if needed.
+		go func() {
+			delay := 5 * time.Second
+			const maxDelay = 2 * time.Minute
+			for attempt := 1; ; attempt++ {
+				_, loginErr := auth.Login(ctx)
+				if loginErr == nil {
+					close(authReady)
+					return
+				}
+				slog.Error("Initial CAS SSO login failed, retrying", "error", loginErr, "attempt", attempt, "retry_in", delay)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				delay *= 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+			}
+		}()
+
+		if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
+			go notifier.StartCommandPoller(ctx, scanner.HandleTelegramCommand)
+			go func() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-authReady:
+				}
+				academic.StartNotificationPoller(ctx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
+					title := "NOTIFIKASI TUGAS BARU"
+					upperKet := strings.ToUpper(ket)
+					if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
+						title = "PENGINGAT TUGAS"
+					}
+					_ = notifier.SendMessage(ctx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+				}, func(kode, ket string) {
+					title := "NOTIFIKASI ETHOL"
+					if k := strings.TrimSpace(kode); k != "" {
+						title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
+					}
+					_ = notifier.SendMessage(ctx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+				})
+			}()
+
+			go func() {
+				if err := scanner.NotifyStarting(ctx, getVersion()); err != nil {
+					slog.Warn("Failed to send Telegram starting notification", "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-authReady:
+				}
+				if err := scanner.NotifyStartup(ctx, getVersion()); err != nil {
+					slog.Warn("Failed to send Telegram startup notification", "error", err)
+				}
+			}()
+		}
 	}
 
 	if *once {
@@ -255,22 +414,6 @@ func run() error {
 		}
 		slog.Info("Scan completed", "attended", attended)
 		return nil
-	}
-
-	if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
-		go func() {
-			if err := scanner.NotifyStarting(ctx, getVersion()); err != nil {
-				slog.Warn("Failed to send Telegram starting notification", "error", err)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-authReady:
-			}
-			if err := scanner.NotifyStartup(ctx, getVersion()); err != nil {
-				slog.Warn("Failed to send Telegram startup notification", "error", err)
-			}
-		}()
 	}
 
 	if !cfg.AutoPresence {
