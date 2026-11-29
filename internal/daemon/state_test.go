@@ -331,6 +331,63 @@ func TestStateManager_AddRecord_UsesWIBDate(t *testing.T) {
 	}
 }
 
+func TestStateManagerReloadAndHash(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state_reload.json")
+
+	sm, err := NewStateManager(statePath)
+	if err != nil {
+		t.Fatalf("new state manager: %v", err)
+	}
+
+	if sm.Hash() != 0 {
+		t.Errorf("expected hash 0 for empty state, got %d", sm.Hash())
+	}
+
+	if err := sm.AddRecord(PresenceRecord{Key: "key_A"}, PresenceRecord{Key: "key_B"}); err != nil {
+		t.Fatalf("add record: %v", err)
+	}
+
+	hash1 := sm.Hash()
+	if hash1 == 0 {
+		t.Fatalf("expected non-zero hash after adding records")
+	}
+
+	// Another manager pointing to same file
+	sm2, err := NewStateManager(statePath)
+	if err != nil {
+		t.Fatalf("new sm2: %v", err)
+	}
+	if sm2.Hash() != hash1 {
+		t.Errorf("expected sm2 hash %d to match sm1 hash %d", sm2.Hash(), hash1)
+	}
+
+	// Update sm by adding a key
+	if err := sm.AddRecord(PresenceRecord{Key: "key_C"}); err != nil {
+		t.Fatalf("add key_C: %v", err)
+	}
+	hash2 := sm.Hash()
+	if hash2 == hash1 {
+		t.Errorf("expected hash to change when key added")
+	}
+
+	// Before reload, sm2 doesn't have key_C
+	if sm2.Has("key_C") {
+		t.Errorf("sm2 should not have key_C before reload")
+	}
+
+	// After reload, sm2 gets key_C and matching hash
+	if err := sm2.Reload(); err != nil {
+		t.Fatalf("reload sm2: %v", err)
+	}
+	if !sm2.Has("key_C") {
+		t.Errorf("sm2 should have key_C after reload")
+	}
+	if sm2.Hash() != hash2 {
+		t.Errorf("expected sm2 hash %d to match sm hash %d after reload", sm2.Hash(), hash2)
+	}
+}
+
 func BenchmarkStateManager_CountWithPrefix(b *testing.B) {
 	sm := &StateManager{
 		records: make(map[string]PresenceRecord),

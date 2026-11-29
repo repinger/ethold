@@ -1390,3 +1390,55 @@ func TestScanner_ScanCoursesInternal_MidCheckUnauthorizedReloadsStudentID(t *tes
 		t.Errorf("expected retried submission to send updated studentID 9999, got %d", id)
 	}
 }
+
+func TestScannerLeaderGate(t *testing.T) {
+	scanner := NewScanner(nil, nil, &PresenceEngine{}, nil, nil, nil, 1)
+
+	// Default: leaderGate is nil -> isLeader() is true
+	if !scanner.isLeader() {
+		t.Errorf("expected isLeader to be true by default")
+	}
+	if !scanner.Status().IsLeader {
+		t.Errorf("expected Status().IsLeader to be true by default")
+	}
+
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	scanner.SetLeaderGate(func() bool {
+		return isLeader.Load()
+	})
+
+	if scanner.isLeader() {
+		t.Errorf("expected isLeader to be false")
+	}
+	if scanner.Status().IsLeader {
+		t.Errorf("expected Status().IsLeader to be false")
+	}
+
+	ctx := context.Background()
+	_, err := scanner.ScanOnce(ctx)
+	if !errors.Is(err, ErrNotLeader) {
+		t.Errorf("expected ErrNotLeader, got %v", err)
+	}
+
+	_, _, err = scanner.TryScanOnce(ctx)
+	if !errors.Is(err, ErrNotLeader) {
+		t.Errorf("expected ErrNotLeader from TryScanOnce, got %v", err)
+	}
+
+	// Flip leader gate to true
+	isLeader.Store(true)
+	if !scanner.isLeader() {
+		t.Errorf("expected isLeader to be true after flip")
+	}
+
+	// Test SetPaused and Wake
+	scanner.SetPaused(true)
+	if !scanner.Status().Paused {
+		t.Errorf("expected Paused to be true")
+	}
+	scanner.SetPaused(false)
+	if scanner.Status().Paused {
+		t.Errorf("expected Paused to be false after unpause")
+	}
+}

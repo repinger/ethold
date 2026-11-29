@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"slices"
@@ -282,4 +283,78 @@ func (sm *StateManager) saveLocked() error {
 	}
 
 	return nil
+}
+
+// Reload reads the state file from disk and updates in-memory records.
+func (sm *StateManager) Reload() error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	data, err := os.ReadFile(sm.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			sm.records = make(map[string]PresenceRecord)
+			return nil
+		}
+		return fmt.Errorf("read state file: %w", err)
+	}
+
+	if len(bytes.TrimSpace(data)) == 0 {
+		sm.records = make(map[string]PresenceRecord)
+		return nil
+	}
+
+	var sf stateFile
+	if err := json.Unmarshal(data, &sf); err != nil {
+		return fmt.Errorf("parse state file: %w", err)
+	}
+
+	capacity := len(sf.AttendedKeys)
+	if len(sf.Records) > capacity {
+		capacity = len(sf.Records)
+	}
+	sm.records = make(map[string]PresenceRecord, capacity)
+
+	for k, rec := range sf.Records {
+		sm.records[k] = rec
+	}
+	for _, k := range sf.AttendedKeys {
+		if _, ok := sm.records[k]; !ok {
+			sm.records[k] = PresenceRecord{Key: k}
+		}
+	}
+
+	if sm.retentionDays > 0 {
+		now := ethol.NowWIB()
+		cutoff := now.AddDate(0, 0, -sm.retentionDays)
+		sm.pruneLocked(cutoff)
+		sm.lastPruneDate = ethol.TodayDate(now)
+	}
+
+	return nil
+}
+
+// Hash returns a 64-bit FNV-1a hash of the attended keys in the state.
+func (sm *StateManager) Hash() uint64 {
+	if sm == nil {
+		return 0
+	}
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	if len(sm.records) == 0 {
+		return 0
+	}
+
+	h := fnv.New64a()
+	keys := make([]string, 0, len(sm.records))
+	for k := range sm.records {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
 }

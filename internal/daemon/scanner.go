@@ -17,6 +17,7 @@ import (
 )
 
 var ErrAutoPresenceDisabled = errors.New("auto-presence is disabled")
+var ErrNotLeader = errors.New("instance is not leader")
 
 type ScannerStatus struct {
 	StartTime        time.Time
@@ -37,6 +38,7 @@ type ScannerStatus struct {
 	ActiveCourse     string
 	CourseCount      int
 	Goroutines       int
+	IsLeader         bool
 }
 
 type commandState struct {
@@ -76,6 +78,9 @@ type Scanner struct {
 	authFailed   atomic.Bool
 	authReady    <-chan struct{}
 	startupMsgID atomic.Int64
+	wakeChan     chan struct{}
+	leaderMu     sync.RWMutex
+	leaderGate   func() bool
 }
 
 func NewScanner(
@@ -103,7 +108,41 @@ func NewScanner(
 		maxDelay:   10 * time.Second,
 		minStagger: 50 * time.Millisecond,
 		maxStagger: 250 * time.Millisecond,
+		wakeChan:   make(chan struct{}, 1),
 	}
+}
+
+// Wake signals the scanner run loop to interrupt its wait timer immediately.
+func (s *Scanner) Wake() {
+	select {
+	case s.wakeChan <- struct{}{}:
+	default:
+	}
+}
+
+// SetPaused toggles the paused state and wakes the run loop if resuming.
+func (s *Scanner) SetPaused(paused bool) {
+	s.paused.Store(paused)
+	if !paused {
+		s.Wake()
+	}
+}
+
+// SetLeaderGate sets a predicate function to check leadership status.
+func (s *Scanner) SetLeaderGate(gate func() bool) {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	s.leaderGate = gate
+}
+
+func (s *Scanner) isLeader() bool {
+	s.leaderMu.RLock()
+	gate := s.leaderGate
+	s.leaderMu.RUnlock()
+	if gate == nil {
+		return true
+	}
+	return gate()
 }
 
 func (s *Scanner) SetAuthReady(ready <-chan struct{}) {
@@ -195,6 +234,7 @@ func (s *Scanner) Status() ScannerStatus {
 		ActiveCourse:     activeCourse,
 		CourseCount:      courseCount,
 		Goroutines:       runtime.NumGoroutine(),
+		IsLeader:         s.isLeader(),
 	}
 }
 
@@ -334,6 +374,9 @@ func (s *Scanner) TryScanCourses(ctx context.Context, targetCourses []ethol.Cour
 	if s.presence == nil {
 		return 0, false, ErrAutoPresenceDisabled
 	}
+	if !s.isLeader() {
+		return 0, false, ErrNotLeader
+	}
 	if !s.isAuthReady() {
 		return 0, false, errors.New("menunggu koneksi ke CAS SSO")
 	}
@@ -360,6 +403,9 @@ func (s *Scanner) TryScanCourses(ctx context.Context, targetCourses []ethol.Cour
 func (s *Scanner) ScanCourses(ctx context.Context, targetCourses []ethol.Course) (int, error) {
 	if s.presence == nil {
 		return 0, ErrAutoPresenceDisabled
+	}
+	if !s.isLeader() {
+		return 0, ErrNotLeader
 	}
 	if err := s.waitAuthReady(ctx); err != nil {
 		return 0, err
@@ -656,8 +702,13 @@ func (s *Scanner) Run(ctx context.Context) error {
 		}
 		devLog("Scan plan evaluated", "in_window", plan.InWindow, "interval", plan.Interval, "courses", len(plan.Courses))
 
-		if s.paused.Load() {
-			slog.Debug("Auto-presence scanner is paused, skipping cycle")
+		isLeader := s.isLeader()
+		if !isLeader || s.paused.Load() {
+			if !isLeader {
+				slog.Debug("Auto-presence scanner is in standby (not leader), skipping cycle")
+			} else {
+				slog.Debug("Auto-presence scanner is paused, skipping cycle")
+			}
 		} else {
 			scanStart := time.Now()
 			attended, err := s.ScanCourses(ctx, plan.Courses)
@@ -673,7 +724,9 @@ func (s *Scanner) Run(ctx context.Context) error {
 		}
 
 		waitInterval := plan.Interval
-		if plan.InWindow || plan.Interval >= ethol.BackgroundInterval {
+		if !isLeader {
+			waitInterval = s.calculateScanInterval(ethol.BackgroundInterval)
+		} else if plan.InWindow || plan.Interval >= ethol.BackgroundInterval {
 			waitInterval = s.calculateScanInterval(plan.Interval)
 		}
 
@@ -683,6 +736,8 @@ func (s *Scanner) Run(ctx context.Context) error {
 			timer.Stop()
 			return nil
 		case <-timer.C:
+		case <-s.wakeChan:
+			timer.Stop()
 		}
 	}
 }
