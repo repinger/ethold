@@ -10,6 +10,7 @@ Lightweight, high-performance automated attendance daemon for E-THOL PENS.
   - `Background Sweep` (outside class windows): scans every 15m across all courses for ad-hoc sessions
 - **Concurrent Scanning**: Worker pool probes courses in parallel (<1.5s/cycle)
 - **Zero Loss Persistence**: Atomic state updates (`attended_keys.json`) prevent duplicate attendance
+- **Active-Standby High Availability**: Zero-dependency 2-node failover over UDP unicast heartbeats with deferred CAS login
 - **Telegram Bot & Alerts**: Notifications on attendance, interactive commands (`/status`, `/check`, `/ping`, `/help`), and optional forum supergroup topic routing
 - **Zero Heavy Dependencies**: Pure Go stdlib + streaming HTML tokenizer
 
@@ -61,6 +62,12 @@ ETHOL_AUTO_PRESENCE=
 | `ETHOL_STATE_RETENTION_DAYS`  | No       | `90`    | Number of days to retain presence records in state file (`0` disables pruning)               |
 | `ETHOL_NOTIF_POLL_INTERVAL`   | No       | `60s`   | Academic notification polling interval (Go duration, e.g. `60s`, `2m`)                      |
 | `ETHOL_INSECURE_ALLOW_EXPIRED_CERT` | No  | `false` | Allow expired HTTPS certs for `*.pens.ac.id` (CA & hostname still verified)                  |
+| `ETHOL_HA_PEER`               | No       | `""`    | Remote peer address (`host:port`) for active-standby heartbeats (empty disables HA)          |
+| `ETHOL_HA_BIND`               | No       | `":7400"` | Local UDP bind address for heartbeat listener                                              |
+| `ETHOL_HA_SECRET`             | No       | `""`    | Shared secret for HMAC-SHA256 heartbeat authentication                                       |
+| `ETHOL_HA_PRIORITY`           | No       | `0`     | Election priority for HA failover (lower value wins)                                         |
+| `ETHOL_HA_HEARTBEAT_INTERVAL` | No       | `2s`    | Heartbeat transmission interval (Go duration, e.g. `2s`)                                     |
+| `ETHOL_HA_FAILOVER_TIMEOUT`   | No       | `6s`    | Silence timeout before standby promotes to leader (Go duration, e.g. `6s`)                   |
 | `LOG_LEVEL`                   | No       | `info` (release) / `debug` (dev) | Log verbosity level: `debug`, `info`, `warn`, or `error`                                     |
 
 > **Note:** Configuration precedence: **CLI flags > System environment variables > `.env` file**.
@@ -106,6 +113,12 @@ go test -v ./...
 | `-state-retention-days`       | `90`                 | Days to retain presence records (0 = keep forever) |
 | `-notif-poll-interval`        | `60s`                | Notification poll interval (0 uses config/default) |
 | `-insecure-allow-expired-cert` | `false`             | Allow expired HTTPS certificates for `*.pens.ac.id`|
+| `-ha-peer`                    | `""`                 | Peer address host:port for heartbeat exchange      |
+| `-ha-bind`                    | `":7400"`            | Local bind address for heartbeat listener          |
+| `-ha-secret`                  | `""`                 | Shared secret for heartbeat HMAC authentication    |
+| `-ha-priority`                | `0`                  | Election priority (lower wins)                     |
+| `-ha-heartbeat-interval`      | `2s`                 | Heartbeat send interval                            |
+| `-ha-failover-timeout`        | `6s`                 | Duration of missed heartbeats before promotion     |
 | `-concurrency`                | `4`                  | Number of concurrent course probe workers          |
 | `-once`                       | `false`              | Run single scan pass and exit                      |
 | `-version`                    | `false`              | Print program version and exit                     |
