@@ -94,6 +94,15 @@ func (s *Scanner) HandleTelegramCommand(ctx context.Context, cmd string) string 
 			activeCourseStr = html.EscapeString(status.ActiveCourse)
 		}
 
+		haSection := ""
+		if haInfo := s.HAStatus(); haInfo != nil && haInfo.Enabled {
+			peerDesc := "menunggu peer"
+			if haInfo.PeerActive {
+				peerDesc = fmt.Sprintf("peer: %s", haInfo.PeerRole)
+			}
+			haSection = fmt.Sprintf("\n\n🛡️ <b>High Availability:</b> %s (%s)", haInfo.Role, peerDesc)
+		}
+
 		return fmt.Sprintf(
 			"📊 <b>Status Sistem</b>\n\n"+
 				"👤 <b>Pengguna:</b> %s\n"+
@@ -107,7 +116,7 @@ func (s *Scanner) HandleTelegramCommand(ctx context.Context, cmd string) string 
 				"• <b>Total Tersimpan:</b> %d entri\n\n"+
 				"📅 <b>Jadwal & Data:</b>\n"+
 				"• <b>Active Session:</b> %s\n"+
-				"• <b>Total Terdaftar:</b> %d item",
+				"• <b>Total Terdaftar:</b> %d item%s",
 			userStr,
 			stateStr,
 			uptime,
@@ -119,6 +128,7 @@ func (s *Scanner) HandleTelegramCommand(ctx context.Context, cmd string) string 
 			status.TotalAttended,
 			activeCourseStr,
 			status.CourseCount,
+			haSection,
 		)
 
 	case "/debug":

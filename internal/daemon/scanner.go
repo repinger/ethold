@@ -81,6 +81,8 @@ type Scanner struct {
 	wakeChan     chan struct{}
 	leaderMu     sync.RWMutex
 	leaderGate   func() bool
+	haMu         sync.RWMutex
+	haProvider   func() *telegram.HAStartupInfo
 }
 
 func NewScanner(
@@ -133,6 +135,24 @@ func (s *Scanner) SetLeaderGate(gate func() bool) {
 	s.leaderMu.Lock()
 	defer s.leaderMu.Unlock()
 	s.leaderGate = gate
+}
+
+// SetHAStatusProvider configures a provider function that returns HA runtime status.
+func (s *Scanner) SetHAStatusProvider(provider func() *telegram.HAStartupInfo) {
+	s.haMu.Lock()
+	defer s.haMu.Unlock()
+	s.haProvider = provider
+}
+
+// HAStatus returns the current HA status from the configured provider, if any.
+func (s *Scanner) HAStatus() *telegram.HAStartupInfo {
+	s.haMu.RLock()
+	provider := s.haProvider
+	s.haMu.RUnlock()
+	if provider != nil {
+		return provider()
+	}
+	return nil
 }
 
 func (s *Scanner) isLeader() bool {
@@ -266,6 +286,10 @@ func (s *Scanner) NotifyStartup(ctx context.Context, version string) error {
 			NipNrp: status.User.NipNrp,
 		}
 	}
+	haInfo := s.HAStatus()
+	if haInfo == nil {
+		haInfo = &telegram.HAStartupInfo{Enabled: false}
+	}
 	return s.notifier.NotifyStartup(ctx, telegram.StartupInfo{
 		Version:       version,
 		User:          user,
@@ -276,6 +300,7 @@ func (s *Scanner) NotifyStartup(ctx context.Context, version string) error {
 		ScanInterval:  status.ScanPlan.Interval,
 		InScanWindow:  status.ScanPlan.InWindow,
 		EditMessageID: s.startupMsgID.Load(),
+		HA:            haInfo,
 	})
 }
 

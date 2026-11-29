@@ -33,4 +33,5 @@ type (
 	AuthManager     = ethol.AuthManager
 	CourseManager   = ethol.CourseManager
 	AcademicManager = ethol.AcademicManager
+	HAStartupInfo   = telegram.HAStartupInfo
 )

@@ -1157,6 +1157,50 @@ func TestScanner_NotifyStartup(t *testing.T) {
 	if !strings.Contains(sentPayload.Text, "Auto-Presence (4 workers) [Direct Chat]") {
 		t.Errorf("expected auto-presence info with direct chat tag, got: %s", sentPayload.Text)
 	}
+	if !strings.Contains(sentPayload.Text, "High Availability:</b> Nonaktif (Standalone)") {
+		t.Errorf("expected standalone HA line by default, got: %s", sentPayload.Text)
+	}
+
+	// Test with HA status provider configured
+	scanner.SetHAStatusProvider(func() *HAStartupInfo {
+		return &HAStartupInfo{
+			Enabled:          true,
+			Role:             "Leader",
+			Priority:         0,
+			Peer:             "127.0.0.1:7400",
+			PeerActive:       true,
+			PeerRole:         "Standby",
+			PeerPriority:     1,
+			LastHeartbeatAge: 2 * time.Second,
+			StateSynced:      true,
+			LocalStateHash:   0xDEADBEEF,
+			PeerStateHash:    0xDEADBEEF,
+		}
+	})
+
+	err = scanner.NotifyStartup(context.Background(), "v1.0.0")
+	if err != nil {
+		t.Fatalf("NotifyStartup failed: %v", err)
+	}
+	if !strings.Contains(sentPayload.Text, "High Availability:</b> Aktif") {
+		t.Errorf("expected HA aktif header, got: %s", sentPayload.Text)
+	}
+	if !strings.Contains(sentPayload.Text, "Peran:</b> Leader (Prioritas: 0)") {
+		t.Errorf("expected peran leader, got: %s", sentPayload.Text)
+	}
+	if !strings.Contains(sentPayload.Text, "Sinkron (Hash: 0x00000000deadbeef)") {
+		t.Errorf("expected state synced detail, got: %s", sentPayload.Text)
+	}
+
+	// Verify /status and /debug reflect HA
+	statusReply := scanner.HandleTelegramCommand(context.Background(), "/status")
+	if !strings.Contains(statusReply, "High Availability:</b> Leader (peer: Standby)") {
+		t.Errorf("expected HA in /status, got: %s", statusReply)
+	}
+	debugReply := scanner.HandleTelegramCommand(context.Background(), "/debug")
+	if !strings.Contains(debugReply, "High Availability:") || !strings.Contains(debugReply, "Role:</b> Leader") {
+		t.Errorf("expected HA in /debug, got: %s", debugReply)
+	}
 
 	nilScanner := NewScanner(auth, courses, presence, academic, state, nil, 4)
 	if err := nilScanner.NotifyStartup(context.Background(), "v1.0.0"); err != nil {

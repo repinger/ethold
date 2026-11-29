@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -260,8 +261,9 @@ func TestHATelegramExclusivity(t *testing.T) {
 	defer cancel()
 
 	var (
-		pollerCtxA    context.Context
+		mu            sync.Mutex
 		pollerCancelA context.CancelFunc
+		pollerCancelB context.CancelFunc
 	)
 
 	electorA := ha.NewElector(ha.ElectorConfig{
@@ -272,20 +274,22 @@ func TestHATelegramExclusivity(t *testing.T) {
 		HeartbeatInterval: 25 * time.Millisecond,
 		FailoverTimeout:   100 * time.Millisecond,
 		OnPromote: func() {
-			pollerCtxA, pollerCancelA = context.WithCancel(ctx)
+			mu.Lock()
+			pollerCtxA, cancel := context.WithCancel(ctx)
+			pollerCancelA = cancel
+			mu.Unlock()
 			go notifierA.StartCommandPoller(pollerCtxA, nil)
 		},
 		OnDemote: func() {
-			if pollerCancelA != nil {
-				pollerCancelA()
+			mu.Lock()
+			cancel := pollerCancelA
+			pollerCancelA = nil
+			mu.Unlock()
+			if cancel != nil {
+				cancel()
 			}
 		},
 	})
-
-	var (
-		pollerCtxB    context.Context
-		pollerCancelB context.CancelFunc
-	)
 
 	electorB := ha.NewElector(ha.ElectorConfig{
 		Bind:              addrB,
@@ -295,12 +299,19 @@ func TestHATelegramExclusivity(t *testing.T) {
 		HeartbeatInterval: 25 * time.Millisecond,
 		FailoverTimeout:   100 * time.Millisecond,
 		OnPromote: func() {
-			pollerCtxB, pollerCancelB = context.WithCancel(ctx)
+			mu.Lock()
+			pollerCtxB, cancel := context.WithCancel(ctx)
+			pollerCancelB = cancel
+			mu.Unlock()
 			go notifierB.StartCommandPoller(pollerCtxB, nil)
 		},
 		OnDemote: func() {
-			if pollerCancelB != nil {
-				pollerCancelB()
+			mu.Lock()
+			cancel := pollerCancelB
+			pollerCancelB = nil
+			mu.Unlock()
+			if cancel != nil {
+				cancel()
 			}
 		},
 	})
@@ -322,13 +333,18 @@ func TestHATelegramExclusivity(t *testing.T) {
 
 	time.Sleep(100 * time.Millisecond)
 
+	mu.Lock()
+	cancelB := pollerCancelB
+	cancelA := pollerCancelA
+	mu.Unlock()
+
 	// Standby B poller context should never have been created
-	if pollerCancelB != nil {
+	if cancelB != nil {
 		t.Errorf("standby B should never have launched a command poller")
 	}
 
-	if pollerCancelA != nil {
-		pollerCancelA()
+	if cancelA != nil {
+		cancelA()
 	}
 }
 

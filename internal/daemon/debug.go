@@ -73,6 +73,16 @@ func (s *Scanner) handleDebug(ctx context.Context) string {
 		}
 	}
 
+	haSection := ""
+	if haInfo := s.HAStatus(); haInfo != nil && haInfo.Enabled {
+		peerStr := fmt.Sprintf("%s (menunggu heartbeat)", haInfo.Peer)
+		if haInfo.PeerActive {
+			peerStr = fmt.Sprintf("%s (%s, prio %d, %v lalu)", haInfo.Peer, haInfo.PeerRole, haInfo.PeerPriority, haInfo.LastHeartbeatAge.Round(time.Second))
+		}
+		haSection = fmt.Sprintf("\n\n🛡️ <b>High Availability:</b>\n• <b>Role:</b> %s (Prio: %d)\n• <b>Peer:</b> %s\n• <b>Synced:</b> %t (Lokal: 0x%016x, Peer: 0x%016x)",
+			haInfo.Role, haInfo.Priority, peerStr, haInfo.StateSynced, haInfo.LocalStateHash, haInfo.PeerStateHash)
+	}
+
 	return fmt.Sprintf(
 		"🛠️ <b>Diagnostik Sistem & Debug</b>\n\n"+
 			"🖥️ <b>Runtime Environment:</b>\n"+
@@ -98,7 +108,7 @@ func (s *Scanner) handleDebug(ctx context.Context) string {
 			"• <b>Courses Cache:</b> %s\n"+
 			"• <b>Academic Cache:</b> %s\n\n"+
 			"👤 <b>CAS Session:</b>\n"+
-			"• <b>Akun:</b> %s",
+			"• <b>Akun:</b> %s%s",
 		runtime.Version(),
 		runtime.GOOS, runtime.GOARCH,
 		os.Getpid(),
@@ -119,5 +129,6 @@ func (s *Scanner) handleDebug(ctx context.Context) string {
 		coursesCacheStr,
 		acadCacheStr,
 		userStr,
+		haSection,
 	)
 }

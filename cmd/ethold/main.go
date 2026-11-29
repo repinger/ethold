@@ -326,6 +326,26 @@ func run() error {
 		scanner.SetLeaderGate(func() bool {
 			return elector.IsLeader()
 		})
+		scanner.SetHAStatusProvider(func() *telegram.HAStartupInfo {
+			st := elector.Status()
+			var age time.Duration
+			if !st.LastPeerHeartbeat.IsZero() {
+				age = time.Since(st.LastPeerHeartbeat).Truncate(time.Second)
+			}
+			return &telegram.HAStartupInfo{
+				Enabled:          true,
+				Role:             st.Role.String(),
+				Priority:         st.Priority,
+				Peer:             st.Peer,
+				PeerActive:       st.PeerActive,
+				PeerRole:         st.PeerRole.String(),
+				PeerPriority:     st.PeerPriority,
+				LastHeartbeatAge: age,
+				LocalStateHash:   st.LocalStateHash,
+				PeerStateHash:    st.PeerStateHash,
+				StateSynced:      st.StateSynced,
+			}
+		})
 		scanner.SetPaused(true)
 
 		go func() {
