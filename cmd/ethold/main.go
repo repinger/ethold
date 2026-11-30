@@ -256,6 +256,10 @@ func run() error {
 					}
 				}
 
+				if termCtx.Err() != nil {
+					return
+				}
+
 				if state != nil {
 					if reloadErr := state.Reload(); reloadErr != nil {
 						slog.Warn("HA: failed to reload state file from disk", "error", reloadErr)
@@ -264,32 +268,42 @@ func run() error {
 					}
 				}
 
-				if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
-					go notifier.StartCommandPoller(termCtx, scanner.HandleTelegramCommand)
+				activated := func() bool {
+					termMu.Lock()
+					defer termMu.Unlock()
+					if termCtx.Err() != nil {
+						return false
+					}
+					if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
+						go notifier.StartCommandPoller(termCtx, scanner.HandleTelegramCommand)
 
-					go academic.StartNotificationPoller(termCtx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
-						title := "NOTIFIKASI TUGAS BARU"
-						upperKet := strings.ToUpper(ket)
-						if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
-							title = "PENGINGAT TUGAS"
-						}
-						_ = notifier.SendMessage(termCtx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-					}, func(kode, ket string) {
-						title := "NOTIFIKASI ETHOL"
-						if k := strings.TrimSpace(kode); k != "" {
-							title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
-						}
-						_ = notifier.SendMessage(termCtx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-					})
+						go academic.StartNotificationPoller(termCtx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
+							title := "NOTIFIKASI TUGAS BARU"
+							upperKet := strings.ToUpper(ket)
+							if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
+								title = "PENGINGAT TUGAS"
+							}
+							_ = notifier.SendMessage(termCtx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+						}, func(kode, ket string) {
+							title := "NOTIFIKASI ETHOL"
+							if k := strings.TrimSpace(kode); k != "" {
+								title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
+							}
+							_ = notifier.SendMessage(termCtx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+						})
 
-					go func() {
-						if err := scanner.NotifyStartup(termCtx, getVersion()); err != nil {
-							slog.Warn("Failed to send Telegram startup notification on promotion", "error", err)
-						}
-					}()
+						go func() {
+							if err := scanner.NotifyStartup(termCtx, getVersion()); err != nil {
+								slog.Warn("Failed to send Telegram startup notification on promotion", "error", err)
+							}
+						}()
+					}
+					scanner.SetPaused(false)
+					return true
+				}()
+				if !activated {
+					return
 				}
-
-				scanner.SetPaused(false)
 				slog.Info("HA: promotion complete, scanner unpaused")
 			}(lCtx)
 		}

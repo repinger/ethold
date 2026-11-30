@@ -2,9 +2,11 @@ package ha
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,6 +49,7 @@ type Elector struct {
 
 	role atomic.Uint32 // stores Role
 
+	transitionMu        sync.Mutex
 	mu                  sync.Mutex
 	lastLeaderHeartbeat time.Time
 	lastPeerHeartbeat   time.Time
@@ -55,6 +58,8 @@ type Elector struct {
 	peerStateHash       uint64
 	conn                *net.UDPConn
 	peerAddr            *net.UDPAddr
+	localAddr           string
+	peerAddrStr         string
 	closeOnce           sync.Once
 	closed              atomic.Bool
 }
@@ -127,21 +132,115 @@ func (e *Elector) Status() ElectorStatus {
 	}
 }
 
+func resolveLocalEndpoint(laddr, raddr *net.UDPAddr) string {
+	if laddr == nil {
+		return ""
+	}
+	if laddr.IP != nil && !laddr.IP.IsUnspecified() {
+		return laddr.String()
+	}
+	if raddr != nil {
+		if probe, err := net.DialUDP("udp", nil, raddr); err == nil {
+			if ua, ok := probe.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+				resolved := &net.UDPAddr{
+					IP:   ua.IP,
+					Port: laddr.Port,
+					Zone: ua.Zone,
+				}
+				_ = probe.Close()
+				return resolved.String()
+			}
+			_ = probe.Close()
+		}
+	}
+	return laddr.String()
+}
+
+func compareEndpoints(local, remote string) int {
+	if la, errL := netip.ParseAddrPort(local); errL == nil {
+		if ra, errR := netip.ParseAddrPort(remote); errR == nil {
+			return la.Compare(ra)
+		}
+	}
+	if local < remote {
+		return -1
+	}
+	if local > remote {
+		return 1
+	}
+	return 0
+}
+
 func (e *Elector) isWinner(peerPriority int, peerAddr string) bool {
 	if e.cfg.Priority != peerPriority {
 		return e.cfg.Priority < peerPriority
 	}
-	if e.cfg.Bind != "" && e.cfg.Peer != "" && e.cfg.Bind != e.cfg.Peer {
-		return e.cfg.Bind < e.cfg.Peer
+
+	e.mu.Lock()
+	local := e.localAddr
+	resolvedPeer := e.peerAddrStr
+	e.mu.Unlock()
+
+	if local == "" && e.cfg.Bind != "" {
+		laddr, _ := net.ResolveUDPAddr("udp", e.cfg.Bind)
+		var raddr *net.UDPAddr
+		if peerAddr != "" {
+			raddr, _ = net.ResolveUDPAddr("udp", peerAddr)
+		}
+		if raddr == nil && e.cfg.Peer != "" {
+			raddr, _ = net.ResolveUDPAddr("udp", e.cfg.Peer)
+		}
+		if laddr != nil {
+			local = resolveLocalEndpoint(laddr, raddr)
+		} else {
+			local = e.cfg.Bind
+		}
 	}
-	if e.cfg.Bind != "" && peerAddr != "" && e.cfg.Bind != peerAddr {
-		return e.cfg.Bind < peerAddr
+
+	remote := peerAddr
+	if remote == "" {
+		remote = resolvedPeer
+	}
+	if remote == "" {
+		remote = e.cfg.Peer
+	}
+
+	if local != "" && remote != "" && local != remote {
+		return compareEndpoints(local, remote) < 0
+	}
+	if e.cfg.Bind != "" && e.cfg.Peer != "" && e.cfg.Bind != e.cfg.Peer {
+		return compareEndpoints(e.cfg.Bind, e.cfg.Peer) < 0
 	}
 	return false
 }
 
+func (e *Elector) invokeTransitionCallback(from, to Role) {
+	slog.Info("HA role transition", "from", from.String(), "to", to.String())
+	switch to {
+	case RoleLeader:
+		if e.cfg.OnPromote != nil {
+			e.cfg.OnPromote()
+		}
+	case RoleStandby:
+		if e.cfg.OnDemote != nil {
+			e.cfg.OnDemote()
+		}
+	}
+}
+
 func (e *Elector) transitionTo(newRole Role) {
+	if newRole != RoleLeader && newRole != RoleStandby {
+		return
+	}
+
+	e.transitionMu.Lock()
+	defer e.transitionMu.Unlock()
+
 	e.mu.Lock()
+	if e.closed.Load() && newRole == RoleLeader {
+		e.mu.Unlock()
+		return
+	}
 	r := e.role.Load()
 	var current Role
 	if r <= 255 {
@@ -154,17 +253,7 @@ func (e *Elector) transitionTo(newRole Role) {
 	e.role.Store(uint32(newRole))
 	e.mu.Unlock()
 
-	slog.Info("HA role transition", "from", current.String(), "to", newRole.String())
-	switch newRole {
-	case RoleLeader:
-		if e.cfg.OnPromote != nil {
-			e.cfg.OnPromote()
-		}
-	case RoleStandby:
-		if e.cfg.OnDemote != nil {
-			e.cfg.OnDemote()
-		}
-	}
+	e.invokeTransitionCallback(current, newRole)
 }
 
 func (e *Elector) sendHeartbeat() error {
@@ -203,7 +292,7 @@ func (e *Elector) sendHeartbeat() error {
 }
 
 func (e *Elector) checkFailover() {
-	if e.Role() == RoleLeader {
+	if e.closed.Load() || e.Role() == RoleLeader {
 		return
 	}
 
@@ -212,17 +301,44 @@ func (e *Elector) checkFailover() {
 	timedOut := elapsed >= e.cfg.FailoverTimeout
 	e.mu.Unlock()
 
-	if timedOut {
-		slog.Warn("HA leader heartbeat timeout, promoting to leader",
-			"elapsed", elapsed, "timeout", e.cfg.FailoverTimeout)
-		e.transitionTo(RoleLeader)
+	if !timedOut {
+		return
 	}
+
+	e.transitionMu.Lock()
+	defer e.transitionMu.Unlock()
+
+	e.mu.Lock()
+	if e.closed.Load() || e.Role() == RoleLeader {
+		e.mu.Unlock()
+		return
+	}
+	elapsed = time.Since(e.lastLeaderHeartbeat)
+	if elapsed < e.cfg.FailoverTimeout {
+		e.mu.Unlock()
+		return
+	}
+	current := e.Role()
+	e.role.Store(uint32(RoleLeader))
+	e.mu.Unlock()
+
+	slog.Warn("HA leader heartbeat timeout, promoting to leader",
+		"elapsed", elapsed, "timeout", e.cfg.FailoverTimeout)
+	e.invokeTransitionCallback(current, RoleLeader)
 }
 
 func (e *Elector) handleIncomingHeartbeat(data []byte, fromAddr string) {
+	if e.closed.Load() {
+		return
+	}
+
 	frame, err := DecodeHeartbeatFrame(data, e.cfg.Secret)
 	if err != nil {
 		slog.Debug("HA invalid heartbeat frame ignored", "error", err)
+		return
+	}
+	if frame.Role != RoleLeader && frame.Role != RoleStandby {
+		slog.Debug("HA heartbeat with invalid role ignored", "role", frame.Role)
 		return
 	}
 
@@ -308,6 +424,8 @@ func (e *Elector) Run(ctx context.Context) error {
 	e.mu.Lock()
 	e.conn = conn
 	e.peerAddr = raddr
+	e.localAddr = resolveLocalEndpoint(laddr, raddr)
+	e.peerAddrStr = raddr.String()
 	e.lastLeaderHeartbeat = time.Now()
 	e.mu.Unlock()
 
@@ -376,11 +494,18 @@ func (e *Elector) Run(ctx context.Context) error {
 		for {
 			n, from, err := conn.ReadFromUDP(buf)
 			if err != nil {
-				if ctx.Err() != nil || e.closed.Load() {
+				if ctx.Err() != nil || e.closed.Load() || errors.Is(err, net.ErrClosed) {
 					return
 				}
-				slog.Debug("HA UDP read error", "error", err)
-				return
+				slog.Debug("HA UDP read error, retrying", "error", err)
+				timer := time.NewTimer(50 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				continue
 			}
 			e.handleIncomingHeartbeat(buf[:n], from.String())
 		}

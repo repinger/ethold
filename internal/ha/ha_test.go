@@ -559,3 +559,162 @@ func BenchmarkHeartbeatDecode(b *testing.B) {
 		_, _ = DecodeHeartbeatFrame(data, clusterKey)
 	}
 }
+
+func getFreePortNum(t *testing.T) string {
+	t.Helper()
+	var lc net.ListenConfig
+	l, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("get free udp port: %v", err)
+	}
+	_, port, err := net.SplitHostPort(l.LocalAddr().String())
+	_ = l.Close()
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	return ":" + port
+}
+
+func TestElectionTiebreak_WildcardBindSymmetric(t *testing.T) {
+	bindA := getFreePortNum(t)
+	bindB := getFreePortNum(t)
+	peerForA := "127.0.0.1" + bindB
+	peerForB := "127.0.0.1" + bindA
+	secret := "wildcard-tiebreak-secret"
+
+	t.Run("startup election with equal priority and wildcard bind", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		electorA := NewElector(ElectorConfig{
+			Bind:              bindA,
+			Peer:              peerForA,
+			Secret:            secret,
+			Priority:          0,
+			HeartbeatInterval: 25 * time.Millisecond,
+			FailoverTimeout:   150 * time.Millisecond,
+		})
+		electorB := NewElector(ElectorConfig{
+			Bind:              bindB,
+			Peer:              peerForB,
+			Secret:            secret,
+			Priority:          0,
+			HeartbeatInterval: 25 * time.Millisecond,
+			FailoverTimeout:   150 * time.Millisecond,
+		})
+
+		go func() { _ = electorA.Run(ctx) }()
+		go func() { _ = electorB.Run(ctx) }()
+
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if electorA.IsLeader() != electorB.IsLeader() {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		if electorA.IsLeader() == electorB.IsLeader() {
+			t.Fatalf("expected exactly one leader with wildcard binds, got A=%s B=%s", electorA.Role(), electorB.Role())
+		}
+	})
+
+	t.Run("split-brain convergence with equal priority and wildcard bind", func(t *testing.T) {
+		bindA2 := getFreePortNum(t)
+		bindB2 := getFreePortNum(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		electorA := NewElector(ElectorConfig{
+			Bind:              bindA2,
+			Peer:              "127.0.0.1" + bindB2,
+			Secret:            secret,
+			Priority:          0,
+			HeartbeatInterval: 25 * time.Millisecond,
+			FailoverTimeout:   150 * time.Millisecond,
+		})
+		electorB := NewElector(ElectorConfig{
+			Bind:              bindB2,
+			Peer:              "127.0.0.1" + bindA2,
+			Secret:            secret,
+			Priority:          0,
+			HeartbeatInterval: 25 * time.Millisecond,
+			FailoverTimeout:   150 * time.Millisecond,
+		})
+
+		electorA.ForceRole(RoleLeader)
+		electorB.ForceRole(RoleLeader)
+
+		go func() { _ = electorA.Run(ctx) }()
+		go func() { _ = electorB.Run(ctx) }()
+
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if electorA.IsLeader() != electorB.IsLeader() {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		if electorA.IsLeader() == electorB.IsLeader() {
+			t.Fatalf("expected split-brain to converge to exactly one leader, got A=%s B=%s", electorA.Role(), electorB.Role())
+		}
+	})
+}
+
+func TestElector_GuardsAndInvalidTransitions(t *testing.T) {
+	secret := "guard-secret"
+	var promoted atomic.Bool
+
+	e := NewElector(ElectorConfig{
+		Bind:              "127.0.0.1:7400",
+		Peer:              "127.0.0.1:7401",
+		Secret:            secret,
+		Priority:          0,
+		HeartbeatInterval: 50 * time.Millisecond,
+		FailoverTimeout:   200 * time.Millisecond,
+		OnPromote: func() {
+			promoted.Store(true)
+		},
+	})
+
+	// Transition to RoleUnknown or invalid role must be ignored
+	e.transitionTo(RoleUnknown)
+	e.transitionTo(Role(0x99))
+	if e.Role() != RoleStandby {
+		t.Fatalf("expected role to remain Standby, got %s", e.Role())
+	}
+
+	// Incoming heartbeat with invalid/unknown role must be ignored
+	badRoleFrame := HeartbeatFrame{
+		Magic:    [4]byte{'E', 'T', 'H', 'D'},
+		EpochNs:  1,
+		Role:     RoleUnknown,
+		Priority: 0,
+	}
+	e.handleIncomingHeartbeat(badRoleFrame.Encode(secret), "127.0.0.1:7401")
+	if st := e.Status(); st.PeerActive {
+		t.Fatalf("expected RoleUnknown heartbeat to be ignored, got PeerActive=true")
+	}
+
+	// checkFailover must not promote when recent leader heartbeat was received
+	leaderFrame := HeartbeatFrame{
+		Magic:    [4]byte{'E', 'T', 'H', 'D'},
+		EpochNs:  2,
+		Role:     RoleLeader,
+		Priority: 1,
+	}
+	e.handleIncomingHeartbeat(leaderFrame.Encode(secret), "127.0.0.1:7401")
+	e.checkFailover()
+	if e.IsLeader() {
+		t.Fatalf("expected checkFailover not to promote after recent leader heartbeat")
+	}
+
+	// Close blocks subsequent promotion
+	_ = e.Close()
+	e.transitionTo(RoleLeader)
+	if e.IsLeader() || promoted.Load() {
+		t.Fatalf("expected closed elector to reject promotion")
+	}
+}
