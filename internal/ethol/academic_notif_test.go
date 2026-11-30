@@ -680,9 +680,9 @@ func TestNormalizeNotifContent(t *testing.T) {
 
 func TestAcademicManager_NotificationPolling_DeduplicateAssignmentReminders_SameBatch(t *testing.T) {
 	var (
-		mu           sync.Mutex
-		taskCalls    int
-		markedRead   = make(map[string]bool)
+		mu         sync.Mutex
+		taskCalls  int
+		markedRead = make(map[string]bool)
 	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1029,5 +1029,109 @@ func TestStartNotificationPoller_ErrorBackoff(t *testing.T) {
 	// Allow jitter tolerance: gap2 (approx 120ms) should be strictly greater than gap1 (approx 60ms)
 	if gap2 <= gap1 {
 		t.Errorf("expected backoff interval to grow: gap1=%v, gap2=%v", gap1, gap2)
+	}
+}
+
+func TestStartNotificationPoller_BackoffNoOverflow(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		pollLogs []time.Time
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/notifikasi/mahasiswa-belum-baca" {
+			mu.Lock()
+			pollLogs = append(pollLogs, time.Now())
+			mu.Unlock()
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	am := NewAcademicManager(server.Client(), server.URL, 10*time.Minute)
+	am.timeNow = func() time.Time {
+		return time.Date(2026, 3, 1, 12, 0, 0, 0, WIBLocation)
+	}
+	am.mu.Lock()
+	am.notifBaselineDone = true
+	am.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 70 consecutive errors with base 1ms (max multiplier 8 -> ~8ms per poll after 3rd error)
+	// Exceeds 64 consecutive errors to verify 1<<consecutiveErrors does not overflow to <= 0.
+	go am.StartNotificationPoller(ctx, 1*time.Millisecond, nil, nil, nil, nil)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(pollLogs)
+		mu.Unlock()
+		if n >= 70 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pollLogs) < 70 {
+		t.Fatalf("expected at least 70 poll attempts, got %d", len(pollLogs))
+	}
+
+	// Polls 65..69 must still wait ~8ms (jitter >= 6.4ms), never 0ms spin-loop
+	tailSpan := pollLogs[69].Sub(pollLogs[64])
+	if tailSpan < 25*time.Millisecond {
+		t.Fatalf("expected capped backoff across polls 65..70 (not 0ms overflow spin), got span=%v", tailSpan)
+	}
+}
+
+func TestPollNotifications_CancelledContextStopsBatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/notifikasi/mahasiswa-belum-baca":
+			_, _ = w.Write([]byte(`{"jumlah":2}`))
+		case "/api/notifikasi/mahasiswa":
+			_, _ = w.Write([]byte(`[
+				{"idNotifikasi":"101","kodeNotifikasi":"TUGAS","keterangan":"Tugas 1","status":1},
+				{"idNotifikasi":"102","kodeNotifikasi":"TUGAS","keterangan":"Tugas 2","status":1}
+			]`))
+		case "/api/notifikasi/mahasiswa-baca-notif":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	am := NewAcademicManager(server.Client(), server.URL, 10*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var seen []string
+	err := am.PollNotifications(ctx, nil, func(ket string) {
+		seen = append(seen, ket)
+		cancel()
+	}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(seen) != 1 || seen[0] != "Tugas 1" {
+		t.Fatalf("expected only Tugas 1 before cancel, got %v", seen)
+	}
+
+	// Item 102 must not have been marked processed in memory, so fresh poll delivers it
+	err = am.PollNotifications(context.Background(), nil, func(ket string) {
+		seen = append(seen, ket)
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error on second poll: %v", err)
+	}
+	if len(seen) != 2 || seen[1] != "Tugas 2" {
+		t.Fatalf("expected Tugas 2 on second poll, got %v", seen)
 	}
 }

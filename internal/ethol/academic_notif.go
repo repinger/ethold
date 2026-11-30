@@ -216,6 +216,9 @@ func (am *AcademicManager) PollNotifications(
 	}
 
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if strings.TrimSpace(item.IDNotifikasi) == "" {
 			continue
 		}
@@ -361,7 +364,10 @@ func (am *AcademicManager) StartNotificationPoller(
 
 		if err != nil && !errors.Is(err, context.Canceled) {
 			consecutiveErrors++
-			multiplier := min(1<<consecutiveErrors, maxBackoffMultiplier)
+			multiplier := 1
+			for i := 0; i < consecutiveErrors && multiplier < maxBackoffMultiplier; i++ {
+				multiplier *= 2
+			}
 			return calculatePollerInterval(interval) * time.Duration(multiplier)
 		}
 
