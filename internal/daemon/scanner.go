@@ -464,6 +464,11 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 	} else {
 		var err error
 		courses, err = s.courses.GetCourses(ctx)
+		if errors.Is(err, ethol.ErrUnauthorized) && s.auth != nil {
+			if reErr := s.auth.EnsureSession(ctx); reErr == nil {
+				courses, err = s.courses.GetCourses(ctx)
+			}
+		}
 		if err != nil {
 			return 0, fmt.Errorf("get courses: %w", err)
 		}
@@ -539,10 +544,15 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 	}
 
 	attendedCount := 0
-	todayStr := ethol.TodayDate(ethol.NowWIB())
+	failedChecks := 0
+	var firstCheckErr error
 
 	for res := range results {
 		if res.err != nil {
+			failedChecks++
+			if firstCheckErr == nil {
+				firstCheckErr = res.err
+			}
 			slog.Warn("Failed checking course presence", "course", res.course.CourseName(), "error", res.err)
 			continue
 		}
@@ -550,6 +560,7 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 			continue
 		}
 
+		todayStr := ethol.TodayDate(ethol.NowWIB())
 		todayKey := todayStr + "_" + res.key
 		if s.state.Has(res.key) || s.state.Has(todayKey) {
 			slog.Debug("Active presence already recorded", "course", res.course.CourseName(), "key", res.key)
@@ -567,6 +578,18 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 				return attendedCount, ctx.Err()
 			case <-timer.C:
 			}
+		}
+
+		if !s.isLeader() {
+			return attendedCount, ErrNotLeader
+		}
+
+		submitNow := ethol.NowWIB()
+		todayStr = ethol.TodayDate(submitNow)
+		todayKey = todayStr + "_" + res.key
+		if s.state.Has(res.key) || s.state.Has(todayKey) {
+			slog.Debug("Active presence already recorded", "course", res.course.CourseName(), "key", res.key)
+			continue
 		}
 
 		user := s.auth.User()
@@ -592,7 +615,7 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 
 		if isSuccess {
 			slog.Info("Presence recorded successfully", "course", res.course.CourseName(), "msg", msg)
-			timeStr := ethol.NowWIB().Format("15:04")
+			timeStr := submitNow.Format("15:04")
 			rec := PresenceRecord{
 				Key:        todayKey,
 				CourseName: res.course.CourseName(),
@@ -628,6 +651,10 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 		} else {
 			slog.Warn("Presence response status not recognized as success", "course", res.course.CourseName(), "msg", msg)
 		}
+	}
+
+	if attendedCount == 0 && failedChecks == len(courseQueue) {
+		return 0, fmt.Errorf("all %d course presence checks failed: %w", failedChecks, firstCheckErr)
 	}
 
 	if s.academic != nil {
@@ -710,31 +737,35 @@ func (s *Scanner) Run(ctx context.Context) error {
 		default:
 		}
 
-		now := ethol.NowWIB()
-		plan := s.computeScanPlan(ctx, now)
-
-		s.statusMu.Lock()
-		s.currentPlan = plan
-		s.statusMu.Unlock()
-
-		modeName := "BACKGROUND"
-		if plan.InWindow {
-			modeName = "AKTIF"
-		}
-		if modeName != s.lastMode {
-			slog.Info("Operational mode changed", "mode", modeName, "interval", plan.Interval, "courses", len(plan.Courses))
-			s.lastMode = modeName
-		}
-		devLog("Scan plan evaluated", "in_window", plan.InWindow, "interval", plan.Interval, "courses", len(plan.Courses))
-
 		isLeader := s.isLeader()
-		if !isLeader || s.paused.Load() {
+		paused := s.paused.Load()
+
+		var waitInterval time.Duration
+		if !isLeader || paused {
 			if !isLeader {
 				slog.Debug("Auto-presence scanner is in standby (not leader), skipping cycle")
 			} else {
 				slog.Debug("Auto-presence scanner is paused, skipping cycle")
 			}
+			waitInterval = s.calculateScanInterval(ethol.BackgroundInterval)
 		} else {
+			now := ethol.NowWIB()
+			plan := s.computeScanPlan(ctx, now)
+
+			s.statusMu.Lock()
+			s.currentPlan = plan
+			s.statusMu.Unlock()
+
+			modeName := "BACKGROUND"
+			if plan.InWindow {
+				modeName = "AKTIF"
+			}
+			if modeName != s.lastMode {
+				slog.Info("Operational mode changed", "mode", modeName, "interval", plan.Interval, "courses", len(plan.Courses))
+				s.lastMode = modeName
+			}
+			devLog("Scan plan evaluated", "in_window", plan.InWindow, "interval", plan.Interval, "courses", len(plan.Courses))
+
 			scanStart := time.Now()
 			attended, err := s.ScanCourses(ctx, plan.Courses)
 			if err != nil {
@@ -746,13 +777,11 @@ func (s *Scanner) Run(ctx context.Context) error {
 					slog.Info("Scan cycle completed", "attended", attended, "duration", time.Since(scanStart))
 				}
 			}
-		}
 
-		waitInterval := plan.Interval
-		if !isLeader {
-			waitInterval = s.calculateScanInterval(ethol.BackgroundInterval)
-		} else if plan.InWindow || plan.Interval >= ethol.BackgroundInterval {
-			waitInterval = s.calculateScanInterval(plan.Interval)
+			waitInterval = plan.Interval
+			if plan.InWindow || plan.Interval >= ethol.BackgroundInterval {
+				waitInterval = s.calculateScanInterval(plan.Interval)
+			}
 		}
 
 		timer := time.NewTimer(waitInterval)
@@ -768,7 +797,7 @@ func (s *Scanner) Run(ctx context.Context) error {
 }
 
 func (s *Scanner) handleScanError(ctx context.Context, err error) {
-	if s.notifier == nil || err == nil || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+	if s.notifier == nil || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrAutoPresenceDisabled) || ctx.Err() != nil {
 		return
 	}
 	if isAuthFailure(err) {

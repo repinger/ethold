@@ -1486,3 +1486,210 @@ func TestScannerLeaderGate(t *testing.T) {
 		t.Errorf("expected Paused to be false after unpause")
 	}
 }
+
+func TestScanner_StandbyAndPausedSkipsComputeScanPlan(t *testing.T) {
+	var apiHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := NewStateManager(filepath.Join(t.TempDir(), "keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := NewAuthManager(client, server.URL, "user", "pass")
+	courses := NewCourseManager(client, server.URL, 10*time.Minute)
+	academic := NewAcademicManager(client, server.URL, 10*time.Minute)
+	presence := NewPresenceEngine(client, server.URL)
+
+	scanner := NewScanner(auth, courses, presence, academic, state, nil, 1)
+	scanner.minDelay, scanner.maxDelay = 0, 0
+	scanner.minStagger, scanner.maxStagger = 0, 0
+	scanner.SetLeaderGate(func() bool { return false })
+	scanner.SetPaused(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- scanner.Run(ctx)
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned unexpected error: %v", err)
+	}
+	if hits := apiHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 ETHOL/CAS requests while standby/paused, got %d", hits)
+	}
+}
+
+func TestScanner_HandleScanError_IgnoresNonServerErrors(t *testing.T) {
+	var tgCalls atomic.Int32
+	tgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tgCalls.Add(1)
+		w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer tgServer.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifier := NewTelegramNotifier(client, tgServer.URL, "token", "123")
+	scanner := NewScanner(nil, nil, &PresenceEngine{}, nil, nil, notifier, 1)
+
+	ctx := context.Background()
+	scanner.handleScanError(ctx, ErrNotLeader)
+	scanner.handleScanError(ctx, ErrAutoPresenceDisabled)
+
+	if scanner.serverDown.Load() || scanner.authFailed.Load() {
+		t.Fatalf("expected serverDown and authFailed to remain false for non-outage errors")
+	}
+	if tgCalls.Load() != 0 {
+		t.Fatalf("expected 0 Telegram notifications, got %d", tgCalls.Load())
+	}
+}
+
+func TestScanner_AllChecksFailedReturnsError(t *testing.T) {
+	var failAll atomic.Bool
+	failAll.Store(true)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/cas-redirect":
+			http.Redirect(w, r, "/cas/login", http.StatusFound)
+		case "/cas/login":
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "text/html")
+				fmt.Fprint(w, `<form id="fm1" action="/cas/login" method="post"></form>`)
+				return
+			}
+			http.Redirect(w, r, "/api/auth/validasi-token", http.StatusFound)
+		case "/api/auth/validasi-token":
+			w.Write([]byte(`{"nomor":1001,"nama":"Test","nipnrp":"123"}`))
+		case "/api/auth/refresh":
+			w.WriteHeader(http.StatusOK)
+		case "/api/auth/config":
+			w.Write([]byte(`{"tahun_aktif":2024,"semester_aktif":1}`))
+		case "/api/kuliah":
+			w.Write([]byte(`[{"nomor":1,"jenis_schema":1,"matakuliah":"MK1"},{"nomor":2,"jenis_schema":1,"matakuliah":"MK2"}]`))
+		case "/api/presensi/aktif-kuliah":
+			if failAll.Load() || r.URL.Query().Get("kuliah") == "1" {
+				http.Error(w, "upstream error", http.StatusInternalServerError)
+				return
+			}
+			w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := NewStateManager(filepath.Join(t.TempDir(), "keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := NewAuthManager(client, server.URL, "user", "pass")
+	courses := NewCourseManager(client, server.URL, 10*time.Minute)
+	presence := NewPresenceEngine(client, server.URL)
+	scanner := NewScanner(auth, courses, presence, nil, state, nil, 2)
+	scanner.minDelay, scanner.maxDelay = 0, 0
+	scanner.minStagger, scanner.maxStagger = 0, 0
+
+	ctx := context.Background()
+	if _, err := auth.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := scanner.ScanOnce(ctx); err == nil {
+		t.Fatalf("expected error when all course presence checks fail")
+	}
+
+	// Partial check failure (1 of 2 succeeds) remains non-fatal
+	failAll.Store(false)
+	if _, err := scanner.ScanOnce(ctx); err != nil {
+		t.Fatalf("expected nil error on partial check failure, got %v", err)
+	}
+}
+
+func TestScanner_DemoteMidScanAbortsBeforeSubmit(t *testing.T) {
+	var (
+		isLeader    atomic.Bool
+		submissions atomic.Int32
+	)
+	isLeader.Store(true)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/cas-redirect":
+			http.Redirect(w, r, "/cas/login", http.StatusFound)
+		case "/cas/login":
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "text/html")
+				fmt.Fprint(w, `<form id="fm1" action="/cas/login" method="post"></form>`)
+				return
+			}
+			http.Redirect(w, r, "/api/auth/validasi-token", http.StatusFound)
+		case "/api/auth/validasi-token":
+			w.Write([]byte(`{"nomor":1001,"nama":"Test","nipnrp":"123"}`))
+		case "/api/auth/refresh":
+			w.WriteHeader(http.StatusOK)
+		case "/api/auth/config":
+			w.Write([]byte(`{"tahun_aktif":2024,"semester_aktif":1}`))
+		case "/api/kuliah":
+			w.Write([]byte(`[{"nomor":1,"jenis_schema":1,"matakuliah":"MK1"}]`))
+		case "/api/presensi/aktif-kuliah":
+			// Simulate HA demotion after open session check before delayed submit
+			isLeader.Store(false)
+			w.Write([]byte(`[{"key":"open-key-1"}]`))
+		case "/api/presensi/mahasiswa":
+			submissions.Add(1)
+			w.Write([]byte(`{"sukses":true,"pesan":"Berhasil"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := NewStateManager(filepath.Join(t.TempDir(), "keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := NewAuthManager(client, server.URL, "user", "pass")
+	courses := NewCourseManager(client, server.URL, 10*time.Minute)
+	presence := NewPresenceEngine(client, server.URL)
+	scanner := NewScanner(auth, courses, presence, nil, state, nil, 1)
+	scanner.minDelay, scanner.maxDelay = 10*time.Millisecond, 10*time.Millisecond
+	scanner.minStagger, scanner.maxStagger = 0, 0
+	scanner.SetLeaderGate(func() bool { return isLeader.Load() })
+
+	ctx := context.Background()
+	if _, err := auth.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = scanner.ScanOnce(ctx)
+	if !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected ErrNotLeader when demoted mid-scan, got %v", err)
+	}
+	if submissions.Load() != 0 {
+		t.Fatalf("expected 0 submissions after mid-scan demotion, got %d", submissions.Load())
+	}
+}

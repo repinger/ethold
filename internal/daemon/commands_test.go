@@ -720,3 +720,84 @@ func TestScanner_AuthReady_Commands(t *testing.T) {
 		t.Fatal("expected isAuthReady to be true after channel close")
 	}
 }
+
+func TestScanner_Commands_ResumeWakesRunLoop(t *testing.T) {
+	scanned := make(chan struct{}, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/cas-redirect":
+			http.Redirect(w, r, "/cas/login", http.StatusFound)
+		case "/cas/login":
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "text/html")
+				fmt.Fprint(w, `<form id="fm1" action="/cas/login" method="post"></form>`)
+				return
+			}
+			http.Redirect(w, r, "/api/auth/validasi-token", http.StatusFound)
+		case "/api/auth/validasi-token":
+			w.Write([]byte(`{"nomor":1001,"nama":"Test","nipnrp":"123"}`))
+		case "/api/auth/refresh":
+			w.WriteHeader(http.StatusOK)
+		case "/api/auth/config":
+			w.Write([]byte(`{"tahun_aktif":2024,"semester_aktif":1}`))
+		case "/api/kuliah":
+			w.Write([]byte(`[{"nomor":1,"jenis_schema":1,"matakuliah":"MK1"}]`))
+		case "/api/presensi/aktif-kuliah":
+			select {
+			case scanned <- struct{}{}:
+			default:
+			}
+			w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := NewStateManager(filepath.Join(t.TempDir(), "keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := NewAuthManager(client, server.URL, "user", "pass")
+	courses := NewCourseManager(client, server.URL, 10*time.Minute)
+	presence := NewPresenceEngine(client, server.URL)
+	scanner := NewScanner(auth, courses, presence, nil, state, nil, 1)
+	scanner.minDelay, scanner.maxDelay = 0, 0
+	scanner.minStagger, scanner.maxStagger = 0, 0
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := auth.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start paused so Run enters its 15-minute BackgroundInterval sleep
+	scanner.HandleTelegramCommand(ctx, "/pause")
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- scanner.Run(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-scanned:
+		t.Fatal("expected no scan while paused")
+	default:
+	}
+
+	// /resume must wake Run immediately rather than waiting 15 minutes
+	scanner.HandleTelegramCommand(ctx, "/resume")
+	select {
+	case <-scanned:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for /resume to wake Scanner.Run")
+	}
+
+	cancel()
+	<-runDone
+}

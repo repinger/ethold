@@ -138,14 +138,14 @@ func (s *Scanner) HandleTelegramCommand(ctx context.Context, cmd string) string 
 		if s.presence == nil {
 			return "⚠️ <b>Auto-presensi tidak aktif.</b>"
 		}
-		s.paused.Store(true)
+		s.SetPaused(true)
 		return "⏸️ <b>Scanning Otomatis Dijeda</b>\nBot tidak akan melakukan scanning secara otomatis. Ketik /resume untuk mengaktifkan kembali."
 
 	case "/resume":
 		if s.presence == nil {
 			return "⚠️ <b>Auto-presensi tidak aktif.</b>"
 		}
-		s.paused.Store(false)
+		s.SetPaused(false)
 		return "▶️ <b>Scanning Otomatis Dilanjutkan</b>\nBot akan kembali melakukan scanning sesuai jadwal."
 
 	case "/whoami":
