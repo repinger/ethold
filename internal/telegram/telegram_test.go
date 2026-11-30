@@ -2389,3 +2389,130 @@ func TestTelegramNotifier_NotifyPresenceSuccess(t *testing.T) {
 		t.Errorf("expected HTML parse mode, got %s", sentPayload.ParseMode)
 	}
 }
+
+func TestTelegramNotifier_EditFallbackPreservesActiveMsgOnSendFailure(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		failEdit       atomic.Bool
+		failSend       atomic.Bool
+		deletedBatches [][]int64
+		editedIDs      []int64
+		nextUpdate     atomic.Int64
+	)
+
+	var currentHandler http.HandlerFunc
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		currentHandler(w, r)
+	}))
+	defer server.Close()
+
+	currentHandler = func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bot123/getUpdates":
+			uid := nextUpdate.Load()
+			resp := tgUpdatesResponse{
+				Ok: true,
+				Result: []tgUpdate{
+					{
+						UpdateID: uid,
+						Message: &tgMessage{
+							MessageID: uid * 10,
+							Chat:      tgChat{ID: 777},
+							Text:      "/status",
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/bot123/editMessageText":
+			var payload tgEditMessagePayload
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			if failEdit.Load() {
+				http.Error(w, `{"ok":false,"description":"Bad Request: transient"}`, http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			editedIDs = append(editedIDs, payload.MessageID)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"message_id": payload.MessageID},
+			})
+		case "/bot123/sendMessage":
+			if failSend.Load() {
+				http.Error(w, `{"ok":false,"description":"Internal Server Error"}`, http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"message_id": 501},
+			})
+		case "/bot123/deleteMessages":
+			var payload tgDeleteMessagesPayload
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			deletedBatches = append(deletedBatches, payload.MessageIDs)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn := NewTelegramNotifier(client, server.URL, "123", "777")
+	tn.rateLimiter = nil
+	ctx := context.Background()
+	cmdHandler := func(ctx context.Context, cmd string) string { return "ok" }
+
+	// 1. Initial command creates activeMsgID 501
+	nextUpdate.Store(1)
+	if _, err := tn.PollOnce(ctx, 1, cmdHandler); err != nil {
+		t.Fatal(err)
+	}
+	waitPendingDeletions(tn)
+
+	// 2. Edit fails AND fallback send fails -> must NOT delete 501 or clear activeMsgID
+	failEdit.Store(true)
+	failSend.Store(true)
+	nextUpdate.Store(2)
+	if _, err := tn.PollOnce(ctx, 2, cmdHandler); err != nil {
+		t.Fatal(err)
+	}
+	waitPendingDeletions(tn)
+
+	mu.Lock()
+	for _, batch := range deletedBatches {
+		for _, id := range batch {
+			if id == 501 {
+				t.Fatalf("expected activeMsgID 501 NOT to be deleted when fallback send fails")
+			}
+		}
+	}
+	mu.Unlock()
+
+	tn.activeMu.Lock()
+	gotActive := tn.activeMsgID
+	tn.activeMu.Unlock()
+	if gotActive != 501 {
+		t.Fatalf("expected activeMsgID to remain 501, got %d", gotActive)
+	}
+
+	// 3. Edit recovers -> edits existing 501 in place
+	failEdit.Store(false)
+	failSend.Store(false)
+	nextUpdate.Store(3)
+	if _, err := tn.PollOnce(ctx, 3, cmdHandler); err != nil {
+		t.Fatal(err)
+	}
+	waitPendingDeletions(tn)
+
+	mu.Lock()
+	if len(editedIDs) != 1 || editedIDs[0] != 501 {
+		t.Fatalf("expected message 501 to be edited on recovery, got %v", editedIDs)
+	}
+	mu.Unlock()
+}

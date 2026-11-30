@@ -1170,29 +1170,12 @@ func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler 
 
 			var toDelete []int64
 
-			targetEditID := int64(0)
+			tn.activeMu.Lock()
+			prevActiveID := tn.activeMsgID
+			prevExtraIDs := tn.extraMsgIDs
+			targetEditID := prevActiveID
 			if u.CallbackQuery != nil && u.CallbackQuery.Message != nil {
 				targetEditID = u.CallbackQuery.Message.MessageID
-			} else {
-				tn.activeMu.Lock()
-				targetEditID = tn.activeMsgID
-				tn.activeMu.Unlock()
-			}
-
-			tn.activeMu.Lock()
-			if targetEditID > 0 {
-				toDelete = append(toDelete, tn.extraMsgIDs...)
-				tn.extraMsgIDs = nil
-				if tn.activeMsgID > 0 && tn.activeMsgID != targetEditID {
-					toDelete = append(toDelete, tn.activeMsgID)
-				}
-			} else {
-				if tn.activeMsgID > 0 {
-					toDelete = append(toDelete, tn.activeMsgID)
-					tn.activeMsgID = 0
-				}
-				toDelete = append(toDelete, tn.extraMsgIDs...)
-				tn.extraMsgIDs = nil
 			}
 			tn.activeMu.Unlock()
 
@@ -1203,10 +1186,12 @@ func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler 
 				editErr := tn.EditMessageText(ctx, targetEditID, chunks[0], markup)
 				if editErr == nil {
 					edited = true
-					tn.activeMu.Lock()
-					tn.activeMsgID = targetEditID
-					tn.activeMu.Unlock()
+					toDelete = append(toDelete, prevExtraIDs...)
+					if prevActiveID > 0 && prevActiveID != targetEditID {
+						toDelete = append(toDelete, prevActiveID)
+					}
 
+					var newExtra []int64
 					if len(chunks) > 1 {
 						for _, chunk := range chunks[1:] {
 							mid, err := tn.sendSingleMessage(ctx, chunk, nil, targetThreadID, false)
@@ -1215,15 +1200,17 @@ func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler 
 								break
 							}
 							if mid > 0 {
-								tn.activeMu.Lock()
-								tn.extraMsgIDs = append(tn.extraMsgIDs, mid)
-								tn.activeMu.Unlock()
+								newExtra = append(newExtra, mid)
 							}
 						}
 					}
+
+					tn.activeMu.Lock()
+					tn.activeMsgID = targetEditID
+					tn.extraMsgIDs = newExtra
+					tn.activeMu.Unlock()
 				} else {
 					slog.Warn("Failed to edit Telegram message, falling back to send", "msg_id", targetEditID, "error", editErr)
-					toDelete = append(toDelete, targetEditID)
 				}
 			}
 
@@ -1233,10 +1220,20 @@ func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler 
 				if sendErr != nil {
 					slog.Error("Failed to reply to Telegram command", "cmd", cmd, "error", sendErr)
 				} else if len(newIDs) > 0 {
+					if prevActiveID > 0 {
+						toDelete = append(toDelete, prevActiveID)
+					}
+					if targetEditID > 0 && targetEditID != prevActiveID {
+						toDelete = append(toDelete, targetEditID)
+					}
+					toDelete = append(toDelete, prevExtraIDs...)
+
 					tn.activeMu.Lock()
 					tn.activeMsgID = newIDs[0]
 					if len(newIDs) > 1 {
-						tn.extraMsgIDs = append(tn.extraMsgIDs, newIDs[1:]...)
+						tn.extraMsgIDs = append([]int64(nil), newIDs[1:]...)
+					} else {
+						tn.extraMsgIDs = nil
 					}
 					tn.activeMu.Unlock()
 				}
