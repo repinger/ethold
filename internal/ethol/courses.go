@@ -219,7 +219,7 @@ func (cm *CourseManager) refreshLocked(ctx context.Context) ([]Course, error) {
 	cm.lastUpdated = time.Now()
 	cm.mu.Unlock()
 
-	slog.Info("Course cache updated", "count", len(courses), "year", tahun, "semester", semester)
+	slog.Debug("Course cache updated", "count", len(courses), "year", tahun, "semester", semester)
 	return slices.Clone(courses), nil
 }
 
