@@ -33,10 +33,10 @@ func TestCourseAndPresenceEngine(t *testing.T) {
 					"nama_matakuliah": map[string]any{"nama": "Sistem Operasi"},
 				},
 				{
-					"nomor":        102,
+					"nomor":       102,
 					"jenisSchema": 0,
-					"dosen":        "Ir. Budi",
-					"matakuliah":   "Jaringan Komputer",
+					"dosen":       "Ir. Budi",
+					"matakuliah":  "Jaringan Komputer",
 				},
 			})
 

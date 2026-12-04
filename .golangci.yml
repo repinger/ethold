@@ -1,23 +1,46 @@
 version: "2"
 
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
 linters:
   default: standard
   enable:
     - bodyclose
     - copyloopvar
+    - depguard
     - durationcheck
+    - errname
     - errorlint
+    - gochecknoinits
     - gocritic
     - gosec
     - makezero
+    - misspell
     - nilerr
     - noctx
     - nolintlint
     - predeclared
     - reassign
     - sloglint
+    - unconvert
     - unparam
   settings:
+    depguard:
+      rules:
+        main:
+          list-mode: strict
+          allow:
+            - $gostd
+            - github.com/repinger/ethold
+            - golang.org/x/net
+          deny:
+            - pkg: "log$"
+              desc: "Use log/slog instead of standard log."
+            - pkg: "math/rand$"
+              desc: "Use math/rand/v2 instead of legacy math/rand."
     errcheck:
       exclude-functions:
         - (*net/http.Response).Body.Close

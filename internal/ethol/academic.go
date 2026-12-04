@@ -24,17 +24,17 @@ type (
 )
 
 type AcademicManager struct {
-	mu                  sync.RWMutex
-	client              *http.Client
-	baseURL             string
-	ttl                 time.Duration
-	scheduleCache       map[string]scheduleCacheEntry   // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
-	taskCache           map[int]taskCacheEntry          // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
-	materialCache       map[int]materialCacheEntry      // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
-	videoCache          map[int]videoCacheEntry         // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
-	attendanceCache     map[string]attendanceCacheEntry // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
-	examCache           map[string]examCacheEntry       // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
-	announcementCache   announcementCacheEntry
+	mu                    sync.RWMutex
+	client                *http.Client
+	baseURL               string
+	ttl                   time.Duration
+	scheduleCache         map[string]scheduleCacheEntry   // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
+	taskCache             map[int]taskCacheEntry          // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
+	materialCache         map[int]materialCacheEntry      // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
+	videoCache            map[int]videoCacheEntry         // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
+	attendanceCache       map[string]attendanceCacheEntry // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
+	examCache             map[string]examCacheEntry       // ponytail: in-memory map with TTL sufficient for single-user daemon; upgrade to bounded LRU if multi-tenant
+	announcementCache     announcementCacheEntry
 	processedNotifIDs     map[string]struct{} // ponytail: in-memory set bounded to maxNotifHistory; upgrade to persistent cache if multi-instance
 	processedNotifQueue   []string
 	notifHead             int
@@ -57,16 +57,16 @@ func NewAcademicManager(client *http.Client, baseURL string, ttl time.Duration) 
 		ttl = 10 * time.Minute
 	}
 	return &AcademicManager{
-		client:            client,
-		baseURL:           strings.TrimRight(baseURL, "/"),
-		ttl:               ttl,
-		timeNow:           time.Now,
-		scheduleCache:     make(map[string]scheduleCacheEntry),
-		taskCache:         make(map[int]taskCacheEntry),
-		materialCache:     make(map[int]materialCacheEntry),
-		videoCache:        make(map[int]videoCacheEntry),
-		attendanceCache:   make(map[string]attendanceCacheEntry),
-		examCache:         make(map[string]examCacheEntry),
+		client:                client,
+		baseURL:               strings.TrimRight(baseURL, "/"),
+		ttl:                   ttl,
+		timeNow:               time.Now,
+		scheduleCache:         make(map[string]scheduleCacheEntry),
+		taskCache:             make(map[int]taskCacheEntry),
+		materialCache:         make(map[int]materialCacheEntry),
+		videoCache:            make(map[int]videoCacheEntry),
+		attendanceCache:       make(map[string]attendanceCacheEntry),
+		examCache:             make(map[string]examCacheEntry),
 		processedNotifIDs:     make(map[string]struct{}),
 		processedNotifContent: make(map[string]time.Time),
 	}

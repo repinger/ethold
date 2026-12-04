@@ -698,4 +698,3 @@ func (am *AcademicManager) FormatCourseRosterText(ctx context.Context, courses [
 	fmt.Fprintf(&sb, "📊 <b>Total:</b> %d mahasiswa (%d mata kuliah)", totalAll, len(rosters))
 	return strings.TrimRight(sb.String(), "\n"), nil
 }
-

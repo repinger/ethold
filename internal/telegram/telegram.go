@@ -172,16 +172,16 @@ const (
 	wibTimestampLayout    = "02-01-2006 15:04:05 WIB"
 )
 
-type sanitizedErr struct {
+type sanitizedError struct {
 	msg string
 	err error
 }
 
-func (e *sanitizedErr) Error() string {
+func (e *sanitizedError) Error() string {
 	return e.msg
 }
 
-func (e *sanitizedErr) Unwrap() error {
+func (e *sanitizedError) Unwrap() error {
 	return e.err
 }
 
@@ -194,7 +194,7 @@ func (tn *TelegramNotifier) sanitizeError(err error) error {
 	if sanitized == raw {
 		return err
 	}
-	return &sanitizedErr{msg: sanitized, err: err}
+	return &sanitizedError{msg: sanitized, err: err}
 }
 
 // ponytail: splits plain lines by newline boundary. upgrade path: html entity aware tree splitting if rich markup spans lines.
