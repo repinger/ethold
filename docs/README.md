@@ -22,7 +22,7 @@ Read the documents in this table for more information:
 | [Architecture](architecture.md) | Shows the system design, components, and data flow. |
 | [Configuration](configuration.md) | Explains environment variables and configuration files. |
 | [Authentication](authentication.md) | Describes the CAS single sign-on process and session management. |
-| [Components](components.md) | Describes each code module in the `internal/ethol` package. |
+| [Components](components.md) | Describes each code module across the `internal/` packages. |
 | [API Reference](api-reference.md) | Lists all ETHOL HTTP endpoints that the client calls. |
 | [Telegram Commands](telegram-commands.md) | Lists all bot commands and their output. |
 | [Deployment](deployment.md) | Gives instructions for Docker and standalone binary setup. |

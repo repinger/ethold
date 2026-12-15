@@ -1,6 +1,6 @@
 # Components
 
-This document describes each module across the `internal/ethol`, `internal/telegram`, and `internal/daemon` packages.
+This document describes each module across the `internal/ethol`, `internal/ha`, `internal/telegram`, and `internal/daemon` packages.
 
 ## Module Summary
 
@@ -42,7 +42,18 @@ This file parses configuration key-value pairs from files.
   - `Password string`
   - `TelegramToken string`
   - `TelegramChatID string`
+  - `TelegramCommandThreadID int64`
+  - `TelegramNotifThreadID int64`
   - `AutoPresence bool`
+  - `InsecureAllowExpiredCert bool`
+  - `StateRetentionDays int`
+  - `NotifPollInterval time.Duration`
+  - `HAPeer string`
+  - `HABind string`
+  - `HASecret string`
+  - `HAPriority int`
+  - `HAHeartbeatInterval time.Duration`
+  - `HAFailoverTimeout time.Duration`
 
 ### Primary Functions
 
@@ -59,7 +70,7 @@ This file configures the underlying HTTP transport for all network communication
 - **Cookie Jar:** Uses `net/http/cookiejar` so that all requests share session cookies.
 - **Browser Profile:** Selects a realistic browser header profile on startup (Chrome, Firefox, Safari, or Edge) and rotates it periodically every 12–24 hours with jitter.
 - **Header Injection:** Wraps transport with `headerTransport` to add `User-Agent`, `Accept-Language`, `Origin`, `Referer`, and `Sec-CH-UA` headers to target hosts.
-- **Connection Pooling:** Configures up to 64 idle connections (32 per host), 90-second idle timeout, 30-second total request timeout.
+- **Connection Pooling:** Configures up to 10 idle connections (6 per host), 45-second idle timeout, and 30-second total request timeout.
 - **TLS Expiry Bypass (Optional):** When `InsecureAllowExpiredCert` is enabled, uses `VerifyConnection` to validate CA trust chain and hostname while tolerating expired certificates exclusively for `pens.ac.id` / `*.pens.ac.id`.
 
 ### Primary Functions
@@ -87,6 +98,7 @@ This file manages the CAS login lifecycle.
 - `(a *AuthManager) Relogin(ctx context.Context) (*UserInfo, error)`: Resets the cookie jar and performs a full login; used by `/relogin`.
 - `(a *AuthManager) EnsureSession(ctx context.Context) error`: Refreshes session via `/api/auth/refresh` or triggers a new login.
 - `(a *AuthManager) User() *UserInfo`: Returns the current user profile in a thread-safe manner.
+- `RetryUnauthorized[T](ctx context.Context, refresh func(context.Context) error, fn func() (T, error)) (T, error)`: Runs `fn` and retries it once after calling `refresh` if `fn` returns `ErrUnauthorized`.
 
 ---
 
@@ -251,18 +263,20 @@ This file manages disk persistence for recorded attendance keys.
   - `CourseName string`
   - `Dosen string`
   - `Time string`
+  - `Date string`
 - `StateManager`: Manages in-memory maps and disk synchronization.
 
 ### Primary Functions
 
-- `NewStateManager(path string, retentionDays int) (*StateManager, error)`: Loads existing state, verifies file permissions, and prunes records older than the retention threshold.
+- `NewStateManager(path string, retentionDays ...int) (*StateManager, error)`: Loads existing state, verifies directory writability, and prunes records older than the retention threshold.
 - `(sm *StateManager) Path() string`: Returns the configured state file path.
 - `(sm *StateManager) Has(key string) bool`: Checks if a key was already recorded.
 - `(sm *StateManager) Count() int`: Returns total count of recorded presence keys.
 - `(sm *StateManager) CountWithPrefix(prefix string) int`: Returns count of keys matching date prefix.
 - `(sm *StateManager) AddRecord(records ...PresenceRecord) error`: Adds records, prunes expired entries, and writes atomically to disk using a reusable buffered writer.
 - `(sm *StateManager) RecordsWithPrefix(prefix string) []PresenceRecord`: Returns records matching a date prefix.
-- `(sm *StateManager) PruneOlderThan(retentionDays int) int`: Evicts records and keys older than the specified day window.
+- `(sm *StateManager) Reload() error`: Reloads the state file from disk and applies retention pruning.
+- `(sm *StateManager) Hash() uint64`: Returns a deterministic 64-bit FNV-1a hash of the stored keys.
 
 ---
 
@@ -299,7 +313,7 @@ This file interfaces with the Telegram Bot API.
 - `(tn *TelegramNotifier) SendSilentMessageIDs(ctx context.Context, text string) ([]int64, error)`: Sends formatted message chunks without notification sound and returns their message IDs.
 - `(tn *TelegramNotifier) SendSilentMessageToThread(ctx context.Context, text string, threadID int64) error`: Sends an HTML formatted message without notification sound to a specific topic thread.
 - `(tn *TelegramNotifier) SendMessageIDs(ctx context.Context, text string) ([]int64, error)`: Sends formatted message chunks and returns their message IDs.
-- `(tn *TelegramNotifier) SendMessageIDsWithMarkup(ctx context.Context, text string, markup any) ([]int64, error)`: Sends formatted message chunks with optional Telegram reply markup attached to the final chunk.
+- `(tn *TelegramNotifier) SendMessageIDsWithMarkupToThread(ctx context.Context, text string, markup any, threadID int64) ([]int64, error)`: Sends formatted message chunks with optional Telegram reply markup to a specific thread and returns their message IDs.
 - `(tn *TelegramNotifier) EditMessageText(ctx context.Context, messageID int64, text string, markup any) error`: Edits an existing message in-place using Telegram's `editMessageText` endpoint, maintaining inline keyboard buttons.
 - `(tn *TelegramNotifier) SetInlineKeyboard(buttons [][]InlineButton)`: Configures an interactive inline keyboard (`InlineKeyboardMarkup`) attached to command replies, sending slash commands via `callback_query` without user message echoes.
 - `(tn *TelegramNotifier) DeleteMessages(ctx context.Context, messageIDs []int64) error`: Deletes messages in batches of up to 100 using Telegram's `deleteMessages` endpoint.
@@ -351,5 +365,5 @@ This package provides two-node active-standby failover and cluster health coordi
 - `(e *Elector) IsLeader() bool`: Reports whether the current node is the active cluster leader.
 - `(e *Elector) Close() error`: Closes the underlying UDP connection and releases resources.
 - `(f *HeartbeatFrame) Encode(secret string) []byte`: Serializes the frame into signed binary data.
-- `DecodeHeartbeatFrame(data []byte, secret string) (HeartbeatFrame, error)`: Validates and unpacks incoming heartbeat frames.
+- `DecodeHeartbeatFrame(data []byte, secret string) (*HeartbeatFrame, error)`: Validates and unpacks incoming heartbeat frames.
 

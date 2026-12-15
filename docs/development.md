@@ -15,30 +15,43 @@ You must install these tools on your development computer:
 .
 ├── cmd/
 │   └── ethold/
-│       └── main.go           # CLI flags and service initialization
+│       ├── main.go               # CLI flags and service initialization
+│       ├── pprof_dev.go          # Dev-only pprof HTTP server (build tag: dev)
+│       └── pprof_release.go      # No-op pprof stub (build tag: !dev)
 ├── internal/
-│   └── ethol/                # Single flat package containing all modules
-│       ├── academic.go
-│       ├── academic_attendance.go
-│       ├── academic_materials.go
-│       ├── academic_notif.go
-│       ├── academic_schedule.go
-│       ├── academic_tasks.go
-│       ├── auth.go
-│       ├── client.go
-│       ├── commands.go
-│       ├── config.go
-│       ├── courses.go
-│       ├── debug.go
-│       ├── dev_log.go        # Debug tracing (build tag: dev)
-│       ├── dev_log_release.go# No-op tracing (build tag: !dev)
-│       ├── log.go            # Pretty CLI log handler
-│       ├── presence.go
-│       ├── scanner.go
-│       ├── scheduler.go
-│       ├── state.go
+│   ├── daemon/                   # Scanner loop, commands, state persistence
+│   │   ├── commands.go
+│   │   ├── debug.go
+│   │   ├── dev_log.go
+│   │   ├── dev_log_release.go
+│   │   ├── scanner.go
+│   │   └── state.go
+│   ├── ethol/                    # ETHOL domain client, auth, academic, scheduler
+│   │   ├── academic.go
+│   │   ├── academic_announcements.go
+│   │   ├── academic_attendance.go
+│   │   ├── academic_exams.go
+│   │   ├── academic_materials.go
+│   │   ├── academic_notif.go
+│   │   ├── academic_schedule.go
+│   │   ├── academic_tasks.go
+│   │   ├── auth.go
+│   │   ├── client.go
+│   │   ├── config.go
+│   │   ├── courses.go
+│   │   ├── dev_log.go            # Debug tracing (build tag: dev)
+│   │   ├── dev_log_release.go    # No-op tracing (build tag: !dev)
+│   │   ├── log.go                # Pretty CLI log handler
+│   │   ├── presence.go
+│   │   └── scheduler.go
+│   ├── ha/                       # Active-standby leader election & heartbeats
+│   │   ├── election.go
+│   │   └── heartbeat.go
+│   └── telegram/                 # Telegram Bot API client and long-polling
+│       ├── dev_log.go
+│       ├── dev_log_release.go
 │       └── telegram.go
-├── docs/                     # Technical documentation
+├── docs/                         # Technical documentation
 ├── go.mod
 ├── Dockerfile
 └── docker-compose.yml
@@ -118,7 +131,7 @@ npx skills experimental_install
 ## Coding Conventions
 
 Adhere to these rules when making changes:
-- Keep code organized within `internal/ethol`, `internal/telegram`, and `internal/daemon`.
+- Keep code organized within `internal/ethol`, `internal/ha`, `internal/telegram`, and `internal/daemon`.
 - Minimize external dependencies. Use the Go standard library first.
 - Write tests beside each source file using the `_test.go` naming convention.
 - Use `t.TempDir()` to create isolated directories for state tests.

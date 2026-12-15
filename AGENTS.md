@@ -127,7 +127,7 @@ go run golang.org/x/tools/cmd/deadcode@latest -tags dev ./...
 ### Error Handling
 - Wrap underlying errors with `%w`: `fmt.Errorf("parse CAS form: %w", err)`.
 - Inspect typed errors using `errors.Is` and `errors.As`.
-- Expose sentinel errors when callers must branch on the failure mode (`ErrUnauthorized`, `ErrNoActivePresence`, `ErrAlreadyAttended`).
+- Expose sentinel errors when callers must branch on the failure mode (`ErrUnauthorized`).
 - Linter rules require specific explanations for any `//nolint:errcheck // reason` directives.
 
 ### Concurrency & Asynchronous Patterns

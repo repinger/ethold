@@ -5,7 +5,7 @@ This document describes the software design and runtime behavior of the system.
 ## System Overview
 
 The system is a single binary written in Go.
-The codebase is organized into three focused packages:
+The codebase is organized into four focused packages:
 - `internal/ethol`: Domain client for ETHOL & CAS SSO (authentication, courses, presence engine, academic manager, scheduler, and HTTP transport).
 - `internal/ha`: Self-contained Active-Standby leader election and UDP heartbeat transport.
 - `internal/telegram`: Telegram Bot API client, rate limiting, long-polling, and inline keyboards.
@@ -129,7 +129,7 @@ Ethold supports self-contained, two-node active-standby failover coordinated via
 - **Standby:** Sends heartbeats every 2 seconds and monitors the leader's pulse. Pauses the scan loop and defers CAS authentication until promotion to prevent session conflicts.
 - **Failover:** If the leader misses heartbeats for 6 seconds (`--ha-failover-timeout`), the standby self-promotes to leader, logs in to CAS, loads local attendance state, and unpauses scanning.
 - **Recovery:** A recovering leader that discovers the peer is already active leader immediately transitions to standby without interrupting the active instance.
-- **Split-Brain Resolution:** If a network partition causes both nodes to assume leadership, both nodes exchange heartbeats once connectivity recovers. The node with higher numerical priority (or lexicographically higher bind address) self-demotes to standby within one heartbeat interval. Any duplicate presence submissions during the partition return `ErrAlreadyAttended`, which is safely ignored.
+- **Split-Brain Resolution:** If a network partition causes both nodes to assume leadership, both nodes exchange heartbeats once connectivity recovers. The node with higher numerical priority (or lexicographically higher bind address) self-demotes to standby within one heartbeat interval. Duplicate presence submissions during the partition return server messages containing `"sudah"`, which `PresenceEngine.Submit` accepts as already recorded.
 
 ### Runtime State Tracking & Telegram Reporting
 The `Elector` maintains a thread-safe snapshot (`Status()`) containing peer heartbeat timing, peer role, peer priority, local and peer attendance state hashes, and synchronization status. When the daemon starts or promotes to leader, Telegram notifications include:
