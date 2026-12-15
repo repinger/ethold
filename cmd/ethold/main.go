@@ -89,6 +89,62 @@ func getVersion() string {
 	return "dev"
 }
 
+// ponytail: fixed backoff params (5s base, 2m cap). upgrade path: make configurable via env if needed.
+func loginWithBackoff(ctx context.Context, auth *ethol.AuthManager, phase string) bool {
+	delay := 5 * time.Second
+	const maxDelay = 2 * time.Minute
+	for attempt := 1; ; attempt++ {
+		if _, err := auth.Login(ctx); err == nil {
+			return true
+		} else {
+			slog.Error("CAS SSO login failed, retrying", "phase", phase, "error", err, "attempt", attempt, "retry_in", delay)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+}
+
+func startNotificationPoller(
+	ctx context.Context,
+	academic *ethol.AcademicManager,
+	auth *ethol.AuthManager,
+	notifier *telegram.Notifier,
+	interval time.Duration,
+) {
+	academic.StartNotificationPoller(ctx, interval, auth.EnsureSession, nil, func(ket string) {
+		title := "NOTIFIKASI TUGAS BARU"
+		upperKet := strings.ToUpper(ket)
+		if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
+			title = "PENGINGAT TUGAS"
+		}
+		_ = notifier.SendMessage(ctx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+	}, func(kode, ket string) {
+		title := "NOTIFIKASI ETHOL"
+		if k := strings.TrimSpace(kode); k != "" {
+			title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
+		}
+		_ = notifier.SendMessage(ctx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
+	})
+}
+
+func applyZeroOverrides(cfg *ethol.Config, setFlags map[string]bool, haPriority, stateRetentionDays int) {
+	if setFlags["ha-priority"] {
+		cfg.HAPriority = haPriority
+	}
+	if setFlags["state-retention-days"] && stateRetentionDays >= 0 {
+		cfg.StateRetentionDays = stateRetentionDays
+	}
+}
+
 func main() {
 	if err := run(); err != nil {
 		os.Exit(1)
@@ -128,11 +184,9 @@ func run() error {
 	slog.SetDefault(slog.New(ethol.NewPrettyHandler(os.Stdout, &ethol.PrettyHandlerOptions{Level: logLevel})))
 	slog.Info("Starting ethold", "version", getVersion())
 
-	haPriorityVal := 0
+	setFlags := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "ha-priority" {
-			haPriorityVal = *haPriority
-		}
+		setFlags[f.Name] = true
 	})
 
 	cfg, err := ethol.LoadConfig(*configPath, ethol.Config{
@@ -147,7 +201,7 @@ func run() error {
 		HAPeer:                   *haPeer,
 		HABind:                   *haBind,
 		HASecret:                 *haSecret,
-		HAPriority:               haPriorityVal,
+		HAPriority:               *haPriority,
 		HAHeartbeatInterval:      *haHeartbeatInterval,
 		HAFailoverTimeout:        *haFailoverTimeout,
 	})
@@ -155,6 +209,7 @@ func run() error {
 		slog.Error("Failed to load configuration", "path", *configPath, "error", err)
 		return err
 	}
+	applyZeroOverrides(cfg, setFlags, *haPriority, *stateRetentionDays)
 
 	client, err := ethol.NewHTTPClient(ethol.ClientConfig{
 		InsecureAllowExpiredCert: cfg.InsecureAllowExpiredCert,
@@ -181,9 +236,6 @@ func run() error {
 		state    *daemon.StateManager
 		presence *ethol.PresenceEngine
 	)
-	if *stateRetentionDays > 0 {
-		cfg.StateRetentionDays = *stateRetentionDays
-	}
 	if cfg.AutoPresence {
 		state, err = daemon.NewStateManager(*statePath, cfg.StateRetentionDays)
 		if err != nil {
@@ -217,46 +269,37 @@ func run() error {
 
 	// High availability active-standby coordinator
 	if cfg.HAPeer != "" {
+		type haTerm struct {
+			cancel context.CancelFunc
+			wg     sync.WaitGroup
+		}
 		var (
 			termMu     sync.Mutex
-			termCancel context.CancelFunc
+			activeTerm *haTerm
 		)
 
 		onPromote := func() {
-			lCtx := func() context.Context {
-				termMu.Lock()
-				defer termMu.Unlock()
-				if termCancel != nil {
-					termCancel()
-				}
-				var c context.Context
-				c, termCancel = context.WithCancel(ctx)
-				return c
-			}()
+			termMu.Lock()
+			prev := activeTerm
+			if prev != nil {
+				prev.cancel()
+			}
+			termCtx, cancel := context.WithCancel(ctx)
+			cur := &haTerm{cancel: cancel}
+			activeTerm = cur
+			termMu.Unlock()
 
-			go func(termCtx context.Context) {
+			go func(prevTerm, curTerm *haTerm, tCtx context.Context) {
 				slog.Info("HA: promoting instance to leader")
-				delay := 5 * time.Second
-				const maxDelay = 2 * time.Minute
-				for attempt := 1; ; attempt++ {
-					_, loginErr := auth.Login(termCtx)
-					if loginErr == nil {
-						slog.Info("HA: CAS SSO login succeeded on promotion")
-						break
-					}
-					slog.Error("HA: CAS SSO login failed on promotion, retrying", "error", loginErr, "attempt", attempt, "retry_in", delay)
-					select {
-					case <-termCtx.Done():
-						return
-					case <-time.After(delay):
-					}
-					delay *= 2
-					if delay > maxDelay {
-						delay = maxDelay
-					}
+				if !loginWithBackoff(tCtx, auth, "ha_promotion") {
+					return
 				}
+				slog.Info("HA: CAS SSO login succeeded on promotion")
 
-				if termCtx.Err() != nil {
+				if prevTerm != nil {
+					prevTerm.wg.Wait()
+				}
+				if tCtx.Err() != nil {
 					return
 				}
 
@@ -271,29 +314,21 @@ func run() error {
 				activated := func() bool {
 					termMu.Lock()
 					defer termMu.Unlock()
-					if termCtx.Err() != nil {
+					if tCtx.Err() != nil {
 						return false
 					}
 					if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
-						go notifier.StartCommandPoller(termCtx, scanner.HandleTelegramCommand)
-
-						go academic.StartNotificationPoller(termCtx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
-							title := "NOTIFIKASI TUGAS BARU"
-							upperKet := strings.ToUpper(ket)
-							if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
-								title = "PENGINGAT TUGAS"
-							}
-							_ = notifier.SendMessage(termCtx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-						}, func(kode, ket string) {
-							title := "NOTIFIKASI ETHOL"
-							if k := strings.TrimSpace(kode); k != "" {
-								title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
-							}
-							_ = notifier.SendMessage(termCtx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-						})
-
+						curTerm.wg.Add(2)
 						go func() {
-							if err := scanner.NotifyStartup(termCtx, getVersion()); err != nil {
+							defer curTerm.wg.Done()
+							notifier.StartCommandPoller(tCtx, scanner.HandleTelegramCommand)
+						}()
+						go func() {
+							defer curTerm.wg.Done()
+							startNotificationPoller(tCtx, academic, auth, notifier, cfg.NotifPollInterval)
+						}()
+						go func() {
+							if err := scanner.NotifyStartup(tCtx, getVersion()); err != nil {
 								slog.Warn("Failed to send Telegram startup notification on promotion", "error", err)
 							}
 						}()
@@ -305,16 +340,15 @@ func run() error {
 					return
 				}
 				slog.Info("HA: promotion complete, scanner unpaused")
-			}(lCtx)
+			}(prev, cur, termCtx)
 		}
 
 		onDemote := func() {
 			termMu.Lock()
-			defer termMu.Unlock()
-			if termCancel != nil {
-				termCancel()
-				termCancel = nil
+			if activeTerm != nil {
+				activeTerm.cancel()
 			}
+			termMu.Unlock()
 
 			scanner.SetPaused(true)
 			slog.Info("HA: demoted to standby, scanner paused and pollers stopped")
@@ -371,27 +405,9 @@ func run() error {
 		authReady := make(chan struct{})
 		scanner.SetAuthReady(authReady)
 
-		// Initial authentication with exponential backoff in background
-		// ponytail: fixed backoff params (5s base, 2m cap). upgrade path: make configurable via env if needed.
 		go func() {
-			delay := 5 * time.Second
-			const maxDelay = 2 * time.Minute
-			for attempt := 1; ; attempt++ {
-				_, loginErr := auth.Login(ctx)
-				if loginErr == nil {
-					close(authReady)
-					return
-				}
-				slog.Error("Initial CAS SSO login failed, retrying", "error", loginErr, "attempt", attempt, "retry_in", delay)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
-				}
-				delay *= 2
-				if delay > maxDelay {
-					delay = maxDelay
-				}
+			if loginWithBackoff(ctx, auth, "startup") {
+				close(authReady)
 			}
 		}()
 
@@ -403,20 +419,7 @@ func run() error {
 					return
 				case <-authReady:
 				}
-				academic.StartNotificationPoller(ctx, cfg.NotifPollInterval, auth.EnsureSession, nil, func(ket string) {
-					title := "NOTIFIKASI TUGAS BARU"
-					upperKet := strings.ToUpper(ket)
-					if strings.Contains(upperKet, "PENGINGAT") || strings.Contains(upperKet, "REMINDER") {
-						title = "PENGINGAT TUGAS"
-					}
-					_ = notifier.SendMessage(ctx, fmt.Sprintf("📝 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-				}, func(kode, ket string) {
-					title := "NOTIFIKASI ETHOL"
-					if k := strings.TrimSpace(kode); k != "" {
-						title = fmt.Sprintf("NOTIFIKASI %s", html.EscapeString(k))
-					}
-					_ = notifier.SendMessage(ctx, fmt.Sprintf("🔔 <b>%s:</b>\n%s", title, html.EscapeString(ket)))
-				})
+				startNotificationPoller(ctx, academic, auth, notifier, cfg.NotifPollInterval)
 			}()
 
 			go func() {

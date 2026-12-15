@@ -1,6 +1,39 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/repinger/ethold/internal/ethol"
+)
+
+func TestApplyZeroOverrides(t *testing.T) {
+	cfg := &ethol.Config{
+		HAPriority:         5,
+		StateRetentionDays: 90,
+	}
+
+	applyZeroOverrides(cfg, map[string]bool{
+		"ha-priority":          true,
+		"state-retention-days": true,
+	}, 0, 0)
+
+	if cfg.HAPriority != 0 {
+		t.Errorf("HAPriority = %d, want 0", cfg.HAPriority)
+	}
+	if cfg.StateRetentionDays != 0 {
+		t.Errorf("StateRetentionDays = %d, want 0", cfg.StateRetentionDays)
+	}
+
+	// Unset flags must preserve config values
+	cfg2 := &ethol.Config{
+		HAPriority:         5,
+		StateRetentionDays: 90,
+	}
+	applyZeroOverrides(cfg2, map[string]bool{}, 0, 0)
+	if cfg2.HAPriority != 5 || cfg2.StateRetentionDays != 90 {
+		t.Errorf("unset flags overwrote config: %+v", cfg2)
+	}
+}
 
 func TestFormatVersion(t *testing.T) {
 	tests := []struct {
