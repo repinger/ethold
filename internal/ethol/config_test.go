@@ -340,6 +340,23 @@ func TestLoadConfigHA(t *testing.T) {
 			t.Errorf("expected override HAFailoverTimeout 10s, got %v", cfg.HAFailoverTimeout)
 		}
 	})
+	t.Run("negative HA priority allowed while negative retention uses default", func(t *testing.T) {
+		t.Setenv("ETHOL_EMAIL", "dummy")
+		t.Setenv("ETHOL_PASSWORD", "dummy")
+		t.Setenv("ETHOL_HA_PRIORITY", "-5")
+		t.Setenv("ETHOL_STATE_RETENTION_DAYS", "-1")
+
+		cfg, err := LoadConfig("")
+		if err != nil {
+			t.Fatalf("LoadConfig unexpected error: %v", err)
+		}
+		if cfg.HAPriority != -5 {
+			t.Errorf("expected HAPriority -5, got %d", cfg.HAPriority)
+		}
+		if cfg.StateRetentionDays != DefaultRetentionDays {
+			t.Errorf("expected default StateRetentionDays %d, got %d", DefaultRetentionDays, cfg.StateRetentionDays)
+		}
+	})
 }
 
 func TestLoadConfig_TooManyOverrides(t *testing.T) {

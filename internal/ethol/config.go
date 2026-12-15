@@ -103,7 +103,7 @@ func resolveValueWithDefault(override, key string, fileEnv map[string]string, de
 	return val
 }
 
-func resolveInt(override int, key string, fileEnv map[string]string, defaultVal int) int {
+func resolveInt(override int, key string, fileEnv map[string]string, defaultVal int, allowNegative bool) int {
 	if override != 0 {
 		return override
 	}
@@ -112,7 +112,7 @@ func resolveInt(override int, key string, fileEnv map[string]string, defaultVal 
 		return defaultVal
 	}
 	d, err := strconv.Atoi(strings.TrimSpace(val))
-	if err != nil || d < 0 {
+	if err != nil || (!allowNegative && d < 0) {
 		return defaultVal
 	}
 	return d
@@ -173,12 +173,12 @@ func LoadConfig(path string, overrides ...Config) (*Config, error) {
 		TelegramNotifThreadID:    resolveInt64(override.TelegramNotifThreadID, "TELEGRAM_NOTIF_THREAD_ID", env),
 		AutoPresence:             override.AutoPresence || parseBool(resolveValue("", "ETHOL_AUTO_PRESENCE", env)),
 		InsecureAllowExpiredCert: override.InsecureAllowExpiredCert || parseBool(resolveValue("", "ETHOL_INSECURE_ALLOW_EXPIRED_CERT", env)),
-		StateRetentionDays:       resolveInt(override.StateRetentionDays, "ETHOL_STATE_RETENTION_DAYS", env, DefaultRetentionDays),
+		StateRetentionDays:       resolveInt(override.StateRetentionDays, "ETHOL_STATE_RETENTION_DAYS", env, DefaultRetentionDays, false),
 		NotifPollInterval:        resolveDuration(override.NotifPollInterval, "ETHOL_NOTIF_POLL_INTERVAL", env, DefaultNotifPollInterval),
 		HAPeer:                   resolveValue(override.HAPeer, "ETHOL_HA_PEER", env),
 		HABind:                   resolveValueWithDefault(override.HABind, "ETHOL_HA_BIND", env, DefaultHABind),
 		HASecret:                 resolveValue(override.HASecret, "ETHOL_HA_SECRET", env),
-		HAPriority:               resolveInt(override.HAPriority, "ETHOL_HA_PRIORITY", env, 0),
+		HAPriority:               resolveInt(override.HAPriority, "ETHOL_HA_PRIORITY", env, 0, true),
 		HAHeartbeatInterval:      resolveDuration(override.HAHeartbeatInterval, "ETHOL_HA_HEARTBEAT_INTERVAL", env, DefaultHAHeartbeatInterval),
 		HAFailoverTimeout:        resolveDuration(override.HAFailoverTimeout, "ETHOL_HA_FAILOVER_TIMEOUT", env, DefaultHAFailoverTimeout),
 	}
