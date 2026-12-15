@@ -454,6 +454,7 @@ func TestNewHTTPClient_ExpiredCertHandling(t *testing.T) {
 			// Route requests for tc.reqHost to the local test TLS server
 			ht := client.Transport.(*headerTransport)
 			baseTransport := ht.base.(*http.Transport)
+			baseTransport.Proxy = nil
 			srvAddr := srv.Listener.Addr().String()
 			baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, srvAddr)
