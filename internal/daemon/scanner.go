@@ -453,50 +453,39 @@ func (s *Scanner) ScanCourses(ctx context.Context, targetCourses []ethol.Course)
 	return attended, err
 }
 
-func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol.Course) (int, error) {
+type courseCheckResult struct {
+	course ethol.Course
+	key    string
+	open   bool
+	err    error
+}
+
+func (s *Scanner) ensureSessionFunc() func(context.Context) error {
+	if s.auth == nil {
+		return nil
+	}
+	return s.auth.EnsureSession
+}
+
+func (s *Scanner) loadCoursesForScan(ctx context.Context, targetCourses []ethol.Course) ([]ethol.Course, error) {
 	if err := s.auth.EnsureSession(ctx); err != nil {
-		return 0, fmt.Errorf("ensure session: %w", err)
+		return nil, fmt.Errorf("ensure session: %w", err)
 	}
-
-	var courses []ethol.Course
 	if len(targetCourses) > 0 {
-		courses = targetCourses
-	} else {
-		var err error
-		courses, err = s.courses.GetCourses(ctx)
-		if errors.Is(err, ethol.ErrUnauthorized) && s.auth != nil {
-			if reErr := s.auth.EnsureSession(ctx); reErr == nil {
-				courses, err = s.courses.GetCourses(ctx)
-			}
-		}
-		if err != nil {
-			return 0, fmt.Errorf("get courses: %w", err)
-		}
+		return targetCourses, nil
 	}
-	if len(courses) == 0 {
-		slog.Debug("No courses to scan")
-		return 0, nil
+	courses, err := ethol.RetryUnauthorized(ctx, s.ensureSessionFunc(), func() ([]ethol.Course, error) {
+		return s.courses.GetCourses(ctx)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get courses: %w", err)
 	}
+	return courses, nil
+}
 
-	activeNomor := 0
-	if s.academic != nil {
-		tahun, semester, _ := s.courses.ActivePeriod(ctx)
-		if active := s.academic.GetActiveCourse(ctx, ethol.NowWIB(), tahun, semester, courses); active != nil {
-			activeNomor = active.Nomor
-		}
-	}
-	s.queueBuf = prepareCourseQueue(s.queueBuf, courses, activeNomor)
-	courseQueue := s.queueBuf
-
-	type checkResult struct {
-		course ethol.Course
-		key    string
-		open   bool
-		err    error
-	}
-
+func (s *Scanner) probeCourses(ctx context.Context, courseQueue []ethol.Course) ([]courseCheckResult, error) {
 	jobs := make(chan ethol.Course, len(courseQueue))
-	results := make(chan checkResult, len(courseQueue))
+	results := make(chan courseCheckResult, len(courseQueue))
 
 	var wg sync.WaitGroup
 	workers := s.concurr
@@ -505,6 +494,7 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 	}
 	devLog("Dispatching scan workers", "courses", len(courseQueue), "workers", workers)
 
+	refresh := s.ensureSessionFunc()
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -519,14 +509,15 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 					case <-timer.C:
 					}
 				}
-				key, open, err := s.presence.CheckCourse(ctx, c)
-				if errors.Is(err, ethol.ErrUnauthorized) {
-					// Session expired mid-check: re-login and retry once
-					if reErr := s.auth.EnsureSession(ctx); reErr == nil {
-						key, open, err = s.presence.CheckCourse(ctx, c)
-					}
+				type checkOut struct {
+					key  string
+					open bool
 				}
-				results <- checkResult{course: c, key: key, open: open, err: err}
+				out, err := ethol.RetryUnauthorized(ctx, refresh, func() (checkOut, error) {
+					key, open, cErr := s.presence.CheckCourse(ctx, c)
+					return checkOut{key: key, open: open}, cErr
+				})
+				results <- courseCheckResult{course: c, key: out.key, open: out.open, err: err}
 			}
 		}()
 	}
@@ -540,14 +531,23 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 	close(results)
 
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
 
+	collected := make([]courseCheckResult, 0, len(results))
+	for res := range results {
+		collected = append(collected, res)
+	}
+	return collected, nil
+}
+
+func (s *Scanner) processOpenPresences(ctx context.Context, results []courseCheckResult, totalCourses int) (int, error) {
 	attendedCount := 0
 	failedChecks := 0
 	var firstCheckErr error
+	refresh := s.ensureSessionFunc()
 
-	for res := range results {
+	for _, res := range results {
 		if res.err != nil {
 			failedChecks++
 			if firstCheckErr == nil {
@@ -592,69 +592,97 @@ func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol
 			continue
 		}
 
-		user := s.auth.User()
-		studentID := 0
-		if user != nil {
-			studentID = user.Nomor
+		type submitOut struct {
+			msg       string
+			isSuccess bool
 		}
-
-		msg, isSuccess, submitErr := s.presence.Submit(ctx, res.course, res.key, studentID)
-		if errors.Is(submitErr, ethol.ErrUnauthorized) {
-			if reErr := s.auth.EnsureSession(ctx); reErr == nil {
-				if u := s.auth.User(); u != nil {
-					studentID = u.Nomor
-				}
-				msg, isSuccess, submitErr = s.presence.Submit(ctx, res.course, res.key, studentID)
+		out, submitErr := ethol.RetryUnauthorized(ctx, refresh, func() (submitOut, error) {
+			studentID := 0
+			if user := s.auth.User(); user != nil {
+				studentID = user.Nomor
 			}
-		}
-
+			msg, ok, err := s.presence.Submit(ctx, res.course, res.key, studentID)
+			return submitOut{msg: msg, isSuccess: ok}, err
+		})
 		if submitErr != nil {
 			slog.Error("Failed to submit presence", "course", res.course.CourseName(), "error", submitErr)
 			continue
 		}
 
-		if isSuccess {
-			slog.Info("Presence recorded successfully", "course", res.course.CourseName(), "msg", msg)
-			timeStr := submitNow.Format("15:04")
-			rec := PresenceRecord{
-				Key:        todayKey,
-				CourseName: res.course.CourseName(),
-				Dosen:      res.course.Dosen,
-				Time:       timeStr,
-			}
-			rawRec := PresenceRecord{
-				Key:        res.key,
-				CourseName: res.course.CourseName(),
-				Dosen:      res.course.Dosen,
-				Time:       timeStr,
-			}
-			if err := s.state.AddRecord(rawRec, rec); err != nil {
-				slog.Error("Failed to persist presence state", "course", res.course.CourseName(), "key", res.key, "error", err)
-			}
-			if s.academic != nil {
-				s.academic.InvalidateAttendanceCache()
-			}
-			respText := msg
-			if s.academic != nil {
-				if attendees, _, total, rErr := s.academic.GetAttendanceRoster(ctx, res.course, res.key); rErr == nil && len(attendees) > 0 {
-					if total > 0 {
-						respText = fmt.Sprintf("%s (%d/%d hadir)", msg, len(attendees), total)
-					} else {
-						respText = fmt.Sprintf("%s (%d hadir)", msg, len(attendees))
-					}
+		if !out.isSuccess {
+			slog.Warn("Presence response status not recognized as success", "course", res.course.CourseName(), "msg", out.msg)
+			continue
+		}
+
+		slog.Info("Presence recorded successfully", "course", res.course.CourseName(), "msg", out.msg)
+		timeStr := submitNow.Format("15:04")
+		rec := PresenceRecord{
+			Key:        todayKey,
+			CourseName: res.course.CourseName(),
+			Dosen:      res.course.Dosen,
+			Time:       timeStr,
+		}
+		rawRec := PresenceRecord{
+			Key:        res.key,
+			CourseName: res.course.CourseName(),
+			Dosen:      res.course.Dosen,
+			Time:       timeStr,
+		}
+		if err := s.state.AddRecord(rawRec, rec); err != nil {
+			slog.Error("Failed to persist presence state", "course", res.course.CourseName(), "key", res.key, "error", err)
+		}
+		if s.academic != nil {
+			s.academic.InvalidateAttendanceCache()
+		}
+		respText := out.msg
+		if s.academic != nil {
+			if attendees, _, total, rErr := s.academic.GetAttendanceRoster(ctx, res.course, res.key); rErr == nil && len(attendees) > 0 {
+				if total > 0 {
+					respText = fmt.Sprintf("%s (%d/%d hadir)", out.msg, len(attendees), total)
+				} else {
+					respText = fmt.Sprintf("%s (%d hadir)", out.msg, len(attendees))
 				}
 			}
-			if s.notifier != nil {
-				_ = s.notifier.NotifyPresenceSuccess(ctx, res.course.CourseName(), res.course.Dosen, res.key, respText)
-			}
-			attendedCount++
-		} else {
-			slog.Warn("Presence response status not recognized as success", "course", res.course.CourseName(), "msg", msg)
 		}
+		if s.notifier != nil {
+			_ = s.notifier.NotifyPresenceSuccess(ctx, res.course.CourseName(), res.course.Dosen, res.key, respText)
+		}
+		attendedCount++
 	}
 
-	if attendedCount == 0 && failedChecks == len(courseQueue) {
+	if attendedCount == 0 && failedChecks == totalCourses {
 		return 0, fmt.Errorf("all %d course presence checks failed: %w", failedChecks, firstCheckErr)
+	}
+	return attendedCount, nil
+}
+
+func (s *Scanner) scanCoursesInternal(ctx context.Context, targetCourses []ethol.Course) (int, error) {
+	courses, err := s.loadCoursesForScan(ctx, targetCourses)
+	if err != nil {
+		return 0, err
+	}
+	if len(courses) == 0 {
+		slog.Debug("No courses to scan")
+		return 0, nil
+	}
+
+	activeNomor := 0
+	if s.academic != nil {
+		tahun, semester, _ := s.courses.ActivePeriod(ctx)
+		if active := s.academic.GetActiveCourse(ctx, ethol.NowWIB(), tahun, semester, courses); active != nil {
+			activeNomor = active.Nomor
+		}
+	}
+	s.queueBuf = prepareCourseQueue(s.queueBuf, courses, activeNomor)
+
+	results, err := s.probeCourses(ctx, s.queueBuf)
+	if err != nil {
+		return 0, err
+	}
+
+	attendedCount, err := s.processOpenPresences(ctx, results, len(s.queueBuf))
+	if err != nil {
+		return attendedCount, err
 	}
 
 	if s.academic != nil {
@@ -675,23 +703,23 @@ func (s *Scanner) computeScanPlan(ctx context.Context, now time.Time) ethol.Scan
 		return ethol.NextScanPlan(now, nil)
 	}
 
-	tahun, semester, err := s.courses.ActivePeriod(ctx)
-	if errors.Is(err, ethol.ErrUnauthorized) && s.auth != nil {
-		if reErr := s.auth.EnsureSession(ctx); reErr == nil {
-			tahun, semester, err = s.courses.ActivePeriod(ctx)
-		}
+	refresh := s.ensureSessionFunc()
+	type periodOut struct {
+		tahun    int
+		semester int
 	}
+	period, err := ethol.RetryUnauthorized(ctx, refresh, func() (periodOut, error) {
+		t, sem, pErr := s.courses.ActivePeriod(ctx)
+		return periodOut{tahun: t, semester: sem}, pErr
+	})
 	if err != nil {
 		slog.Warn("Failed to get active period for scan plan", "error", err)
 		return ethol.NextScanPlan(now, nil)
 	}
 
-	items, err := s.academic.GetSchedule(ctx, tahun, semester)
-	if errors.Is(err, ethol.ErrUnauthorized) && s.auth != nil {
-		if reErr := s.auth.EnsureSession(ctx); reErr == nil {
-			items, err = s.academic.GetSchedule(ctx, tahun, semester)
-		}
-	}
+	items, err := ethol.RetryUnauthorized(ctx, refresh, func() ([]ethol.ScheduleItem, error) {
+		return s.academic.GetSchedule(ctx, period.tahun, period.semester)
+	})
 	if err != nil {
 		slog.Warn("Failed to get schedule for scan plan, falling back to active interval", "error", err)
 		return ethol.ScanPlan{
@@ -701,12 +729,9 @@ func (s *Scanner) computeScanPlan(ctx context.Context, now time.Time) ethol.Scan
 		}
 	}
 
-	courses, err := s.courses.GetCourses(ctx)
-	if errors.Is(err, ethol.ErrUnauthorized) && s.auth != nil {
-		if reErr := s.auth.EnsureSession(ctx); reErr == nil {
-			courses, err = s.courses.GetCourses(ctx)
-		}
-	}
+	courses, err := ethol.RetryUnauthorized(ctx, refresh, func() ([]ethol.Course, error) {
+		return s.courses.GetCourses(ctx)
+	})
 	if err != nil {
 		slog.Warn("Failed to get courses for scan plan", "error", err)
 		return ethol.NextScanPlan(now, nil)
