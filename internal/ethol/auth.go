@@ -20,6 +20,19 @@ import (
 
 var ErrUnauthorized = errors.New("unauthorized: session expired")
 
+// RetryUnauthorized executes fn and, if it returns ErrUnauthorized, calls refresh
+// and retries fn once. If refresh fails, refresh's error is returned.
+func RetryUnauthorized[T any](ctx context.Context, refresh func(context.Context) error, fn func() (T, error)) (T, error) {
+	res, err := fn()
+	if errors.Is(err, ErrUnauthorized) && refresh != nil {
+		if reErr := refresh(ctx); reErr != nil {
+			return res, reErr
+		}
+		return fn()
+	}
+	return res, err
+}
+
 type UserInfo struct {
 	Nomor  int    `json:"nomor"`
 	Nama   string `json:"nama"`

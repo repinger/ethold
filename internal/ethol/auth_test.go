@@ -2,6 +2,7 @@ package ethol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -507,6 +508,95 @@ func TestAuthManager_UserReturnsCopy(t *testing.T) {
 	u2 := auth.User()
 	if u2.Nama != "Original Name" {
 		t.Errorf("User() allowed mutating internal state: got %q, want %q", u2.Nama, "Original Name")
+	}
+}
+
+func TestRetryUnauthorized(t *testing.T) {
+	refreshErr := errors.New("refresh failed")
+	otherErr := errors.New("other error")
+
+	tests := []struct {
+		name        string
+		fnErrs      []error
+		refreshErr  error
+		nilRefresh  bool
+		wantVal     string
+		wantErr     error
+		wantCalls   int
+		wantRefresh int
+	}{
+		{
+			name:        "succeeds without retry",
+			fnErrs:      []error{nil},
+			wantVal:     "ok",
+			wantCalls:   1,
+			wantRefresh: 0,
+		},
+		{
+			name:        "non-unauthorized error does not retry",
+			fnErrs:      []error{otherErr},
+			wantErr:     otherErr,
+			wantCalls:   1,
+			wantRefresh: 0,
+		},
+		{
+			name:        "retries once on ErrUnauthorized",
+			fnErrs:      []error{ErrUnauthorized, nil},
+			wantVal:     "ok",
+			wantCalls:   2,
+			wantRefresh: 1,
+		},
+		{
+			name:        "propagates refresh error",
+			fnErrs:      []error{ErrUnauthorized},
+			refreshErr:  refreshErr,
+			wantErr:     refreshErr,
+			wantCalls:   1,
+			wantRefresh: 1,
+		},
+		{
+			name:        "nil refresh returns ErrUnauthorized",
+			fnErrs:      []error{ErrUnauthorized},
+			nilRefresh:  true,
+			wantErr:     ErrUnauthorized,
+			wantCalls:   1,
+			wantRefresh: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			refreshes := 0
+			var refresh func(context.Context) error
+			if !tc.nilRefresh {
+				refresh = func(context.Context) error {
+					refreshes++
+					return tc.refreshErr
+				}
+			}
+
+			got, err := RetryUnauthorized(t.Context(), refresh, func() (string, error) {
+				idx := calls
+				calls++
+				if idx < len(tc.fnErrs) && tc.fnErrs[idx] != nil {
+					return "", tc.fnErrs[idx]
+				}
+				return "ok", nil
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if got != tc.wantVal {
+				t.Errorf("val = %q, want %q", got, tc.wantVal)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if refreshes != tc.wantRefresh {
+				t.Errorf("refreshes = %d, want %d", refreshes, tc.wantRefresh)
+			}
+		})
 	}
 }
 
