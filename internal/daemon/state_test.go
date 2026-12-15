@@ -47,15 +47,18 @@ func TestStateManager(t *testing.T) {
 		t.Fatal("persisted keys not found after reload")
 	}
 
-	if err := sm2.AddRecord(PresenceRecord{Key: "2026-09-10_abc"}, PresenceRecord{Key: "2026-09-10_def"}, PresenceRecord{Key: "2026-09-09_xyz"}); err != nil {
+	today := ethol.TodayDate(ethol.NowWIB())
+	yesterday := ethol.TodayDate(ethol.NowWIB().AddDate(0, 0, -1))
+	k1, k2, k3 := today+"_abc", today+"_def", yesterday+"_xyz"
+	if err := sm2.AddRecord(PresenceRecord{Key: k1}, PresenceRecord{Key: k2}, PresenceRecord{Key: k3}); err != nil {
 		t.Fatalf("add prefixed keys: %v", err)
 	}
 
-	todayRecords := sm2.RecordsWithPrefix("2026-09-10_")
+	todayRecords := sm2.RecordsWithPrefix(today + "_")
 	if len(todayRecords) != 2 {
 		t.Fatalf("expected 2 records with prefix, got %d", len(todayRecords))
 	}
-	if todayRecords[0].Key != "2026-09-10_abc" || todayRecords[1].Key != "2026-09-10_def" {
+	if todayRecords[0].Key != k1 || todayRecords[1].Key != k2 {
 		t.Fatalf("unexpected records: %v", todayRecords)
 	}
 }
@@ -82,8 +85,10 @@ func TestStateManager_Records(t *testing.T) {
 		t.Fatalf("new state manager: %v", err)
 	}
 
+	today := ethol.TodayDate(ethol.NowWIB())
+	key := today + "_key1"
 	rec := PresenceRecord{
-		Key:        "2026-09-10_key1",
+		Key:        key,
 		CourseName: "Pemrograman Web",
 		Dosen:      "Dr. Tech",
 		Time:       "08:30",
@@ -93,11 +98,11 @@ func TestStateManager_Records(t *testing.T) {
 		t.Fatalf("add record: %v", err)
 	}
 
-	if !sm.Has("2026-09-10_key1") {
+	if !sm.Has(key) {
 		t.Fatal("expected key to exist")
 	}
 
-	recs := sm.RecordsWithPrefix("2026-09-10_")
+	recs := sm.RecordsWithPrefix(today + "_")
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -110,7 +115,7 @@ func TestStateManager_Records(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload state manager: %v", err)
 	}
-	recs2 := sm2.RecordsWithPrefix("2026-09-10_")
+	recs2 := sm2.RecordsWithPrefix(today + "_")
 	if len(recs2) != 1 || recs2[0].CourseName != "Pemrograman Web" {
 		t.Fatalf("unexpected reloaded records: %+v", recs2)
 	}
@@ -120,8 +125,11 @@ func TestStateManager_LegacyMigration(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "legacy.json")
 
+	today := ethol.TodayDate(ethol.NowWIB())
+	legacyKey := today + "_legacy"
+
 	// Write old-style JSON without records field
-	oldJSON := `{"attended_keys":["legacy-key","2026-09-10_legacy"],"last_updated":"2026-09-10T00:00:00Z"}`
+	oldJSON := fmt.Sprintf(`{"attended_keys":["legacy-key",%q],"last_updated":"%sT00:00:00Z"}`, legacyKey, today)
 	if err := os.WriteFile(statePath, []byte(oldJSON), 0644); err != nil {
 		t.Fatalf("write legacy file: %v", err)
 	}
@@ -131,15 +139,15 @@ func TestStateManager_LegacyMigration(t *testing.T) {
 		t.Fatalf("load legacy state: %v", err)
 	}
 
-	if !sm.Has("legacy-key") || !sm.Has("2026-09-10_legacy") {
+	if !sm.Has("legacy-key") || !sm.Has(legacyKey) {
 		t.Fatal("expected legacy keys to exist")
 	}
 
-	recs := sm.RecordsWithPrefix("2026-09-10_")
+	recs := sm.RecordsWithPrefix(today + "_")
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 legacy record, got %d", len(recs))
 	}
-	if recs[0].Key != "2026-09-10_legacy" || recs[0].CourseName != "" {
+	if recs[0].Key != legacyKey || recs[0].CourseName != "" {
 		t.Fatalf("unexpected legacy record: %+v", recs[0])
 	}
 }
