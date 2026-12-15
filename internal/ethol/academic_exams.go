@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 )
 
 type ExamInfo struct {
@@ -89,8 +88,9 @@ func (ei ExamItem) LecturerName() string {
 func (am *AcademicManager) GetExams(ctx context.Context, tahun, semester, jenis int) ([]ExamItem, error) {
 	key := fmt.Sprintf("%d-%d-%d", tahun, semester, jenis)
 
+	now := am.now()
 	am.mu.RLock()
-	if entry, ok := am.examCache[key]; ok && time.Since(entry.timestamp) < am.ttl {
+	if entry, ok := am.examCache[key]; ok && now.Sub(entry.timestamp) < am.ttl {
 		items := entry.items
 		am.mu.RUnlock()
 		return items, nil
@@ -137,8 +137,8 @@ func (am *AcademicManager) GetExams(ctx context.Context, tahun, semester, jenis 
 		return strings.Compare(a.CourseName(), b.CourseName())
 	})
 
+	now = am.now()
 	am.mu.Lock()
-	now := time.Now()
 	am.sweepExpiredLocked(now)
 	am.examCache[key] = examCacheEntry{
 		items:     items,

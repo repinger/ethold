@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 )
 
 type MaterialItem struct {
@@ -73,7 +72,7 @@ func (am *AcademicManager) fetchCourseItems(ctx context.Context, c Course, apiPa
 		return nil, ErrUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil
+		return nil, fmt.Errorf("fetch %s failed: HTTP %d", label, resp.StatusCode)
 	}
 
 	var items []MaterialItem
@@ -81,8 +80,8 @@ func (am *AcademicManager) fetchCourseItems(ctx context.Context, c Course, apiPa
 		return nil, fmt.Errorf("decode %s: %w", label, err)
 	}
 
+	now := am.now()
 	am.mu.Lock()
-	now := time.Now()
 	am.sweepExpiredLocked(now)
 	cache[c.Nomor] = cacheEntry[[]MaterialItem]{
 		items:     items,
@@ -109,55 +108,8 @@ func (am *AcademicManager) getCourseItems(
 	cache map[int]cacheEntry[[]MaterialItem],
 	fetch func(context.Context, Course) ([]MaterialItem, error),
 ) ([]MaterialItem, error) {
-	results := make([][]MaterialItem, len(courses))
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	sem := make(chan struct{}, maxAcademicConcurrency)
-itemLoop:
-	for i, c := range courses {
-		am.mu.RLock()
-		entry, cached := cache[c.Nomor]
-		am.mu.RUnlock()
-
-		if cached && time.Since(entry.timestamp) < am.ttl {
-			results[i] = entry.items
-			continue
-		}
-
-		select {
-		case <-ctx.Done():
-			break itemLoop
-		case sem <- struct{}{}:
-		}
-
-		wg.Add(1)
-		go func(idx int, crs Course) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			items, err := fetch(ctx, crs)
-			if err != nil {
-				errOnce.Do(func() {
-					firstErr = err
-					cancel()
-				})
-				return
-			}
-			results[idx] = items
-		}(i, c)
-	}
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
+	results, err := fetchCachedPerCourse(ctx, am, courses, cache, fetch)
+	if err != nil {
 		return nil, err
 	}
 

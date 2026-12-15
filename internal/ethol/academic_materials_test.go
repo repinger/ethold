@@ -128,6 +128,20 @@ func TestAcademicManager_MaterialsAndVideos(t *testing.T) {
 	if _, err := unauthAM.GetCourseVideos(ctx, courses); !errors.Is(err, ErrUnauthorized) {
 		t.Errorf("expected ErrUnauthorized for videos, got %v", err)
 	}
+
+	// 7. Test 500 Server Error
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}))
+	defer errServer.Close()
+
+	errAM := NewAcademicManager(client, errServer.URL, 5*time.Minute)
+	if _, err := errAM.GetCourseMaterials(ctx, courses); err == nil {
+		t.Errorf("expected error on 500 status for materials, got nil")
+	}
+	if _, err := errAM.GetCourseVideos(ctx, courses); err == nil {
+		t.Errorf("expected error on 500 status for videos, got nil")
+	}
 }
 
 func TestAcademicManager_FormatMaterialsText_Concurrent(t *testing.T) {

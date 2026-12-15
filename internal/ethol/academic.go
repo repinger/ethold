@@ -1,6 +1,7 @@
 package ethol
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -72,6 +73,105 @@ func NewAcademicManager(client *http.Client, baseURL string, ttl time.Duration) 
 	}
 }
 
+func (am *AcademicManager) now() time.Time {
+	if am.timeNow != nil {
+		return am.timeNow()
+	}
+	return time.Now()
+}
+
+func runCourseFanOut[T any](ctx context.Context, courses []Course, fn func(context.Context, Course) (T, error)) ([]T, error) {
+	results := make([]T, len(courses))
+	if len(courses) == 0 {
+		return results, nil
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+
+	sem := make(chan struct{}, maxAcademicConcurrency)
+loop:
+	for i, c := range courses {
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+
+		wg.Add(1)
+		go func(idx int, crs Course) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			val, err := fn(ctx, crs)
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+				return
+			}
+			results[idx] = val
+		}(i, c)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func fetchCachedPerCourse[T any](
+	ctx context.Context,
+	am *AcademicManager,
+	courses []Course,
+	cache map[int]cacheEntry[[]T],
+	fetch func(context.Context, Course) ([]T, error),
+) ([][]T, error) {
+	results := make([][]T, len(courses))
+	if len(courses) == 0 {
+		return results, nil
+	}
+
+	now := am.now()
+	var missIdx []int
+	am.mu.RLock()
+	for i, c := range courses {
+		if entry, cached := cache[c.Nomor]; cached && now.Sub(entry.timestamp) < am.ttl {
+			results[i] = entry.items
+		} else {
+			missIdx = append(missIdx, i)
+		}
+	}
+	am.mu.RUnlock()
+
+	if len(missIdx) == 0 {
+		return results, nil
+	}
+
+	misses := make([]Course, len(missIdx))
+	for i, origIdx := range missIdx {
+		misses[i] = courses[origIdx]
+	}
+	fetched, err := runCourseFanOut(ctx, misses, fetch)
+	if err != nil {
+		return nil, err
+	}
+	for i, origIdx := range missIdx {
+		results[origIdx] = fetched[i]
+	}
+	return results, nil
+}
+
 func (am *AcademicManager) InvalidateAttendanceCache() {
 	am.mu.Lock()
 	defer am.mu.Unlock()
@@ -79,9 +179,10 @@ func (am *AcademicManager) InvalidateAttendanceCache() {
 }
 
 func (am *AcademicManager) SweepExpired() {
+	now := am.now()
 	am.mu.Lock()
 	defer am.mu.Unlock()
-	am.sweepExpiredLocked(time.Now())
+	am.sweepExpiredLocked(now)
 }
 
 func sweepMap[K comparable, V any](m map[K]cacheEntry[V], ttl time.Duration, now time.Time) {
@@ -131,9 +232,9 @@ type AcademicCacheStats struct {
 }
 
 func (am *AcademicManager) CacheStats() AcademicCacheStats {
+	now := am.now()
 	am.mu.RLock()
 	defer am.mu.RUnlock()
-	now := time.Now()
 
 	annCount := 0
 	if !am.announcementCache.timestamp.IsZero() && now.Sub(am.announcementCache.timestamp) < am.ttl {

@@ -318,11 +318,12 @@ func (am *AcademicManager) fetchStudentHistory(ctx context.Context, c Course, st
 	if respHist.StatusCode == http.StatusUnauthorized {
 		return nil, ErrUnauthorized
 	}
+	if respHist.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch riwayat failed: HTTP %d", respHist.StatusCode)
+	}
 	var studentItems []studentHistoryItem
-	if respHist.StatusCode == http.StatusOK {
-		if err := json.NewDecoder(io.LimitReader(respHist.Body, 256*1024)).Decode(&studentItems); err != nil {
-			return nil, fmt.Errorf("decode riwayat: %w", err)
-		}
+	if err := json.NewDecoder(io.LimitReader(respHist.Body, 256*1024)).Decode(&studentItems); err != nil {
+		return nil, fmt.Errorf("decode riwayat: %w", err)
 	}
 	return studentItems, nil
 }
@@ -356,11 +357,12 @@ func (am *AcademicManager) fetchLecturerHistory(ctx context.Context, c Course, t
 	if respDosen.StatusCode == http.StatusUnauthorized {
 		return nil, ErrUnauthorized
 	}
+	if respDosen.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch presensi dosen failed: HTTP %d", respDosen.StatusCode)
+	}
 	var lecturerItems []lecturerHistoryItem
-	if respDosen.StatusCode == http.StatusOK {
-		if err := json.NewDecoder(io.LimitReader(respDosen.Body, 256*1024)).Decode(&lecturerItems); err != nil {
-			return nil, fmt.Errorf("decode presensi dosen: %w", err)
-		}
+	if err := json.NewDecoder(io.LimitReader(respDosen.Body, 256*1024)).Decode(&lecturerItems); err != nil {
+		return nil, fmt.Errorf("decode presensi dosen: %w", err)
 	}
 	return lecturerItems, nil
 }
@@ -465,8 +467,9 @@ func (am *AcademicManager) getAttendanceStatsAt(ctx context.Context, now time.Ti
 	todayStrAlt := nowWIB.Format("2006-01-02")
 
 	key := fmt.Sprintf("%d-%d-%d-%s", tahun, semester, studentID, todayStr)
+	curNow := am.now()
 	am.mu.RLock()
-	if entry, ok := am.attendanceCache[key]; ok && time.Since(entry.timestamp) < am.ttl {
+	if entry, ok := am.attendanceCache[key]; ok && curNow.Sub(entry.timestamp) < am.ttl {
 		stats := entry.items
 		am.mu.RUnlock()
 		return stats, nil
@@ -492,46 +495,15 @@ func (am *AcademicManager) getAttendanceStatsAt(ctx context.Context, now time.Ti
 		berandaRata, berandaTotal, hasBeranda = am.fetchBerandaStats(cancelCtx, tahun, semester)
 	}()
 
-	results := make([]CourseAttendance, len(courses))
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-
-	sem := make(chan struct{}, maxAcademicConcurrency)
-courseLoop:
-	for i, c := range courses {
-		select {
-		case <-cancelCtx.Done():
-			break courseLoop
-		case sem <- struct{}{}:
-		}
-
-		wg.Add(1)
-		go func(idx int, crs Course) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			ca, err := am.fetchCourseAttendance(cancelCtx, crs, tahun, semester, studentID, todayStr, todayStrAlt)
-			if err != nil {
-				errOnce.Do(func() {
-					firstErr = err
-					cancel()
-				})
-				return
-			}
-			results[idx] = ca
-		}(i, c)
-	}
-	wg.Wait()
-	berandaWg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
+	results, err := runCourseFanOut(cancelCtx, courses, func(cctx context.Context, crs Course) (CourseAttendance, error) {
+		return am.fetchCourseAttendance(cctx, crs, tahun, semester, studentID, todayStr, todayStrAlt)
+	})
+	if err != nil {
+		cancel()
+		berandaWg.Wait()
 		return nil, err
 	}
+	berandaWg.Wait()
 
 	for _, ca := range results {
 		stats.TotalMhsSemester += ca.Hadir
@@ -555,8 +527,8 @@ courseLoop:
 		stats.Percentage = 100.0
 	}
 
+	nowTime := am.now()
 	am.mu.Lock()
-	nowTime := time.Now()
 	am.sweepExpiredLocked(nowTime)
 	am.attendanceCache[key] = attendanceCacheEntry{
 		items:     stats,
@@ -608,7 +580,7 @@ func (am *AcademicManager) fetchCourseRoster(ctx context.Context, c Course) (int
 		return 0, ErrUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, nil
+		return 0, fmt.Errorf("fetch course roster failed: HTTP %d", resp.StatusCode)
 	}
 
 	var students []EnrolledStudent
@@ -621,53 +593,16 @@ func (am *AcademicManager) fetchCourseRoster(ctx context.Context, c Course) (int
 
 func (am *AcademicManager) GetCourseRosters(ctx context.Context, courses []Course) ([]CourseRosterSummary, error) {
 	// ponytail: no cache; fetch-on-demand is fast and infrequent for roster summary; add TTL cache if latency becomes an issue.
-	results := make([]CourseRosterSummary, len(courses))
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	sem := make(chan struct{}, maxAcademicConcurrency)
-rosterLoop:
-	for i, c := range courses {
-		select {
-		case <-ctx.Done():
-			break rosterLoop
-		case sem <- struct{}{}:
+	return runCourseFanOut(ctx, courses, func(cctx context.Context, crs Course) (CourseRosterSummary, error) {
+		count, err := am.fetchCourseRoster(cctx, crs)
+		if err != nil {
+			return CourseRosterSummary{}, err
 		}
-
-		wg.Add(1)
-		go func(idx int, crs Course) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			count, err := am.fetchCourseRoster(ctx, crs)
-			if err != nil {
-				errOnce.Do(func() {
-					firstErr = err
-					cancel()
-				})
-				return
-			}
-			results[idx] = CourseRosterSummary{
-				Course: crs,
-				Total:  count,
-			}
-		}(i, c)
-	}
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	return results, nil
+		return CourseRosterSummary{
+			Course: crs,
+			Total:  count,
+		}, nil
+	})
 }
 
 func (am *AcademicManager) FormatCourseRosterText(ctx context.Context, courses []Course) (string, error) {

@@ -33,30 +33,39 @@ type ScanPlan struct {
 	InWindow bool
 }
 
+func wibDayValue(t time.Time) int {
+	d := int(t.In(WIBLocation).Weekday())
+	if d == 0 {
+		return 7
+	}
+	return d
+}
+
+func scheduleItemWindow(item ScheduleItem, dayWIB time.Time, targetDayVal int) (time.Time, time.Time, bool) {
+	if item.DayValue() != targetDayVal {
+		return time.Time{}, time.Time{}, false
+	}
+	start, err := parseClockToTime(item.JamAwal, dayWIB)
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	end, err := parseClockToTime(item.JamAkhir, dayWIB)
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	return start.Add(-WindowLeadTime), end.Add(WindowTrailTime), true
+}
+
 func ComputeScanWindows(items []ScheduleItem, courses []Course, day time.Time) []ScanWindow {
 	dayWIB := day.In(WIBLocation)
-	targetDayVal := int(dayWIB.Weekday())
-	if targetDayVal == 0 {
-		targetDayVal = 7
-	}
+	targetDayVal := wibDayValue(dayWIB)
 
 	var raw []ScanWindow
 	for _, item := range items {
-		if item.DayValue() != targetDayVal {
+		wStart, wEnd, ok := scheduleItemWindow(item, dayWIB, targetDayVal)
+		if !ok {
 			continue
 		}
-
-		start, err := parseClockToTime(item.JamAwal, dayWIB)
-		if err != nil {
-			continue
-		}
-		end, err := parseClockToTime(item.JamAkhir, dayWIB)
-		if err != nil {
-			continue
-		}
-
-		wStart := start.Add(-WindowLeadTime)
-		wEnd := end.Add(WindowTrailTime)
 
 		var matchedCourses []Course
 		if c := matchCourse(item, courses); c != nil {

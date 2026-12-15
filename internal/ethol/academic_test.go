@@ -442,3 +442,44 @@ func TestAcademicManager_Eviction(t *testing.T) {
 		t.Errorf("announcementCache not evicted")
 	}
 }
+
+func TestAcademicManager_TimeNowControlsCacheTTL(t *testing.T) {
+	var scheduleCalls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&scheduleCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[{"hari":"Senin","jam_awal":"08:00","jam_akhir":"10:00","matakuliah":"Test","kuliah":1}]`))
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 15, 8, 0, 0, 0, WIBLocation)
+	am := NewAcademicManager(client, server.URL, 5*time.Minute)
+	am.timeNow = func() time.Time { return now }
+
+	if _, err := am.GetSchedule(context.Background(), 2026, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := am.GetSchedule(context.Background(), 2026, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&scheduleCalls); got != 1 {
+		t.Fatalf("expected 1 fetch within TTL, got %d", got)
+	}
+
+	// Advance fake clock past TTL: CacheStats, SweepExpired, and GetSchedule all reflect expiry
+	now = now.Add(6 * time.Minute)
+	if stats := am.CacheStats(); stats.SchedulesCount != 0 {
+		t.Errorf("expected 0 valid schedules after fake clock advance, got %d", stats.SchedulesCount)
+	}
+	if _, err := am.GetSchedule(context.Background(), 2026, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&scheduleCalls); got != 2 {
+		t.Fatalf("expected 2nd fetch after fake clock advance, got %d", got)
+	}
+}

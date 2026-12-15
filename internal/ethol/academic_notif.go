@@ -182,9 +182,9 @@ func (am *AcademicManager) InitNotificationBaseline(ctx context.Context) error {
 		return err
 	}
 
+	now := am.now()
 	am.mu.Lock()
 	defer am.mu.Unlock()
-	now := time.Now()
 	for _, item := range items {
 		if strings.TrimSpace(item.IDNotifikasi) == "" {
 			continue
@@ -238,7 +238,7 @@ func (am *AcademicManager) PollNotifications(
 		kode := strings.ToUpper(strings.TrimSpace(item.KodeNotifikasi))
 		isTask := strings.Contains(kode, "TUGAS") || strings.Contains(strings.ToLower(item.Keterangan), "tugas")
 		if isTask {
-			now := time.Now()
+			now := am.now()
 			am.mu.Lock()
 			if am.isDuplicateTaskContentLocked(item.Keterangan, now) {
 				am.mu.Unlock()
@@ -312,14 +312,9 @@ func (am *AcademicManager) StartNotificationPoller(
 		if done {
 			return nil
 		}
-		err := am.InitNotificationBaseline(pollCtx)
-		if errors.Is(err, ErrUnauthorized) && ensureAuth != nil {
-			if reErr := ensureAuth(pollCtx); reErr == nil {
-				err = am.InitNotificationBaseline(pollCtx)
-			} else {
-				err = reErr
-			}
-		}
+		_, err := RetryUnauthorized(pollCtx, ensureAuth, func() (struct{}, error) {
+			return struct{}{}, am.InitNotificationBaseline(pollCtx)
+		})
 		return err
 	}
 
@@ -339,24 +334,16 @@ func (am *AcademicManager) StartNotificationPoller(
 				}
 			}
 		} else {
-			err = am.PollNotifications(pollCtx, onPresenceNotif, onTaskNotif, onOtherNotif)
-			if errors.Is(err, ErrUnauthorized) && ensureAuth != nil {
-				if reErr := ensureAuth(pollCtx); reErr == nil {
-					err = am.PollNotifications(pollCtx, onPresenceNotif, onTaskNotif, onOtherNotif)
-				} else {
-					err = reErr
-				}
-			}
+			_, err = RetryUnauthorized(pollCtx, ensureAuth, func() (struct{}, error) {
+				return struct{}{}, am.PollNotifications(pollCtx, onPresenceNotif, onTaskNotif, onOtherNotif)
+			})
 			if err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("Notification poller cycle failed", "error", err)
 			}
 			am.SweepExpired()
 		}
 
-		now := time.Now()
-		if am.timeNow != nil {
-			now = am.timeNow()
-		}
+		now := am.now()
 		if IsNightWIB(now) {
 			consecutiveErrors = 0
 			return calculatePollerInterval(interval * 10)

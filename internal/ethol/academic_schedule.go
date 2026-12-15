@@ -73,8 +73,9 @@ func (si ScheduleItem) DayValue() int {
 func (am *AcademicManager) GetSchedule(ctx context.Context, tahun, semester int) ([]ScheduleItem, error) {
 	key := fmt.Sprintf("%d-%d", tahun, semester)
 
+	now := am.now()
 	am.mu.RLock()
-	if entry, ok := am.scheduleCache[key]; ok && time.Since(entry.timestamp) < am.ttl {
+	if entry, ok := am.scheduleCache[key]; ok && now.Sub(entry.timestamp) < am.ttl {
 		items := entry.items
 		am.mu.RUnlock()
 		return items, nil
@@ -116,8 +117,8 @@ func (am *AcademicManager) GetSchedule(ctx context.Context, tahun, semester int)
 		return strings.Compare(a.JamAwal, b.JamAwal)
 	})
 
+	now = am.now()
 	am.mu.Lock()
-	now := time.Now()
 	am.sweepExpiredLocked(now)
 	am.scheduleCache[key] = scheduleCacheEntry{
 		items:     items,
@@ -182,9 +183,10 @@ func (am *AcademicManager) CachedActiveCourse(now time.Time, tahun, semester int
 	}
 
 	key := fmt.Sprintf("%d-%d", tahun, semester)
+	cur := am.now()
 	am.mu.RLock()
 	entry, ok := am.scheduleCache[key]
-	if !ok || time.Since(entry.timestamp) >= am.ttl || len(entry.items) == 0 {
+	if !ok || cur.Sub(entry.timestamp) >= am.ttl || len(entry.items) == 0 {
 		am.mu.RUnlock()
 		return nil
 	}
@@ -197,28 +199,13 @@ func (am *AcademicManager) CachedActiveCourse(now time.Time, tahun, semester int
 
 func findActiveCourse(items []ScheduleItem, courses []Course, now time.Time) *Course {
 	nowWIB := now.In(WIBLocation)
-	nowWeekday := nowWIB.Weekday()
-	nowDayVal := int(nowWeekday)
-	if nowDayVal == 0 {
-		nowDayVal = 7
-	}
+	nowDayVal := wibDayValue(nowWIB)
 
 	for _, item := range items {
-		if item.DayValue() != nowDayVal {
+		windowStart, windowEnd, ok := scheduleItemWindow(item, nowWIB, nowDayVal)
+		if !ok {
 			continue
 		}
-
-		start, err := parseClockToTime(item.JamAwal, nowWIB)
-		if err != nil {
-			continue
-		}
-		end, err := parseClockToTime(item.JamAkhir, nowWIB)
-		if err != nil {
-			continue
-		}
-
-		windowStart := start.Add(-15 * time.Minute)
-		windowEnd := end.Add(20 * time.Minute)
 
 		if (nowWIB.Equal(windowStart) || nowWIB.After(windowStart)) &&
 			(nowWIB.Equal(windowEnd) || nowWIB.Before(windowEnd)) {
@@ -242,10 +229,7 @@ func (am *AcademicManager) FormatScheduleText(ctx context.Context, now time.Time
 	}
 
 	nowWIB := now.In(WIBLocation)
-	todayVal := int(nowWIB.Weekday())
-	if todayVal == 0 {
-		todayVal = 7
-	}
+	todayVal := wibDayValue(nowWIB)
 
 	var sb strings.Builder
 	sb.Grow(len(items) * 128)

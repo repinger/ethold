@@ -72,6 +72,17 @@ func TestAcademicManager_Tasks(t *testing.T) {
 	if !strings.Contains(emptyTasksText, "Tidak ada tugas aktif") {
 		t.Errorf("expected empty tasks message, got %s", emptyTasksText)
 	}
+
+	// 4. Test 500 Server Error
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}))
+	defer errServer.Close()
+
+	errAM := NewAcademicManager(client, errServer.URL, 5*time.Minute)
+	if _, err := errAM.GetPendingTasks(ctx, courses); err == nil {
+		t.Errorf("expected error on 500 status for tasks, got nil")
+	}
 }
 
 func TestIsTaskSubmitted(t *testing.T) {

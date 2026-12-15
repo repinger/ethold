@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 )
 
 type AnnouncementItem struct {
@@ -38,8 +37,9 @@ func (a AnnouncementItem) ItemContent() string {
 }
 
 func (am *AcademicManager) GetAnnouncements(ctx context.Context) ([]AnnouncementItem, error) {
+	now := am.now()
 	am.mu.RLock()
-	if !am.announcementCache.timestamp.IsZero() && time.Since(am.announcementCache.timestamp) < am.ttl {
+	if !am.announcementCache.timestamp.IsZero() && now.Sub(am.announcementCache.timestamp) < am.ttl {
 		items := am.announcementCache.items
 		am.mu.RUnlock()
 		return items, nil
@@ -94,8 +94,8 @@ func (am *AcademicManager) GetAnnouncements(ctx context.Context) ([]Announcement
 		items[i].TanggalIndonesia = ""
 	}
 
+	now = am.now()
 	am.mu.Lock()
-	now := time.Now()
 	am.sweepExpiredLocked(now)
 	am.announcementCache = announcementCacheEntry{
 		items:     items,

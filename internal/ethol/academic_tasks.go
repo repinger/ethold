@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -44,7 +43,7 @@ func (am *AcademicManager) fetchTasks(ctx context.Context, c Course) ([]TaskItem
 		return nil, ErrUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil
+		return nil, fmt.Errorf("fetch tasks failed: HTTP %d", resp.StatusCode)
 	}
 
 	var items []TaskItem
@@ -52,8 +51,8 @@ func (am *AcademicManager) fetchTasks(ctx context.Context, c Course) ([]TaskItem
 		return nil, fmt.Errorf("decode tasks: %w", err)
 	}
 
+	now := am.now()
 	am.mu.Lock()
-	now := time.Now()
 	am.sweepExpiredLocked(now)
 	am.taskCache[c.Nomor] = taskCacheEntry{
 		items:     items,
@@ -65,55 +64,8 @@ func (am *AcademicManager) fetchTasks(ctx context.Context, c Course) ([]TaskItem
 }
 
 func (am *AcademicManager) GetPendingTasks(ctx context.Context, courses []Course) ([]TaskItem, error) {
-	results := make([][]TaskItem, len(courses))
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	sem := make(chan struct{}, maxAcademicConcurrency)
-taskLoop:
-	for i, c := range courses {
-		am.mu.RLock()
-		entry, cached := am.taskCache[c.Nomor]
-		am.mu.RUnlock()
-
-		if cached && time.Since(entry.timestamp) < am.ttl {
-			results[i] = entry.items
-			continue
-		}
-
-		select {
-		case <-ctx.Done():
-			break taskLoop
-		case sem <- struct{}{}:
-		}
-
-		wg.Add(1)
-		go func(idx int, crs Course) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			items, err := am.fetchTasks(ctx, crs)
-			if err != nil {
-				errOnce.Do(func() {
-					firstErr = err
-					cancel()
-				})
-				return
-			}
-			results[idx] = items
-		}(i, c)
-	}
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
+	results, err := fetchCachedPerCourse(ctx, am, courses, am.taskCache, am.fetchTasks)
+	if err != nil {
 		return nil, err
 	}
 

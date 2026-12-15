@@ -282,6 +282,12 @@ func TestAcademicManager_AttendanceRoster(t *testing.T) {
 	if _, _, _, err := errAM.GetAttendanceRoster(ctx, course, "KEY"); err == nil {
 		t.Errorf("expected error on 500 status for roster, got nil")
 	}
+	if _, err := errAM.fetchStudentHistory(ctx, course, 1001); err == nil {
+		t.Errorf("expected error on 500 status for student history, got nil")
+	}
+	if _, err := errAM.fetchLecturerHistory(ctx, Course{Nomor: 501, NomorDosen: 123}, 2026, 1); err == nil {
+		t.Errorf("expected error on 500 status for lecturer history, got nil")
+	}
 
 	// Test Cancelled Context
 	cancCtx, cancel := context.WithCancel(ctx)
@@ -479,6 +485,17 @@ func TestAcademicManager_CourseRoster(t *testing.T) {
 	badAM := NewAcademicManager(client, badJSONServer.URL, 5*time.Minute)
 	if _, err := badAM.fetchCourseRoster(ctx, courses[0]); err == nil {
 		t.Fatal("expected error on malformed JSON, got nil")
+	}
+
+	// 5b. Test 500 Server Error
+	errRosterServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}))
+	defer errRosterServer.Close()
+
+	errRosterAM := NewAcademicManager(client, errRosterServer.URL, 5*time.Minute)
+	if _, err := errRosterAM.GetCourseRosters(ctx, courses); err == nil {
+		t.Fatal("expected error on 500 status for course roster, got nil")
 	}
 
 	// 6. Test cancelled context
