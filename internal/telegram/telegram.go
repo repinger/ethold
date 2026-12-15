@@ -991,20 +991,25 @@ func (tn *TelegramNotifier) answerCallbackQuery(ctx context.Context, queryID, te
 	return nil
 }
 
-func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler func(ctx context.Context, cmd string) string) (int64, error) {
-	if tn.token == "" || tn.chatID == "" {
-		return offset, nil
-	}
+type tgUpdateInput struct {
+	chatID     int64
+	threadID   int64
+	text       string
+	userMsgID  int64
+	callbackID string
+	callback   *tgCallbackQuery
+}
 
+func (tn *TelegramNotifier) fetchUpdates(ctx context.Context, offset int64) ([]tgUpdate, error) {
 	endpoint := fmt.Sprintf("%s/bot%s/getUpdates?offset=%d&timeout=20", tn.baseURL, tn.token, offset)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return offset, tn.sanitizeError(fmt.Errorf("create getUpdates req: %w", err))
+		return nil, tn.sanitizeError(fmt.Errorf("create getUpdates req: %w", err))
 	}
 
 	resp, err := tn.pollClient.Do(req)
 	if err != nil {
-		return offset, tn.sanitizeError(fmt.Errorf("getUpdates request: %w", err))
+		return nil, tn.sanitizeError(fmt.Errorf("getUpdates request: %w", err))
 	}
 	defer resp.Body.Close()
 
@@ -1012,284 +1017,313 @@ func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler 
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		errText := strings.TrimSpace(string(respBody))
 		if resp.StatusCode == http.StatusConflict {
-			return offset, errPollConflict
+			return nil, errPollConflict
 		}
 		if errText != "" {
-			return offset, tn.sanitizeError(fmt.Errorf("getUpdates http %d: %s", resp.StatusCode, errText))
+			return nil, tn.sanitizeError(fmt.Errorf("getUpdates http %d: %s", resp.StatusCode, errText))
 		}
-		return offset, fmt.Errorf("getUpdates http %d", resp.StatusCode)
+		return nil, fmt.Errorf("getUpdates http %d", resp.StatusCode)
 	}
 
 	var updatesResp tgUpdatesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&updatesResp); err != nil {
-		return offset, tn.sanitizeError(fmt.Errorf("decode getUpdates: %w", err))
+		return nil, tn.sanitizeError(fmt.Errorf("decode getUpdates: %w", err))
+	}
+	return updatesResp.Result, nil
+}
+
+func extractUpdateInput(u tgUpdate) (tgUpdateInput, bool) {
+	if u.Message != nil {
+		return tgUpdateInput{
+			chatID:    u.Message.Chat.ID,
+			threadID:  u.Message.MessageThreadID,
+			text:      u.Message.Text,
+			userMsgID: u.Message.MessageID,
+		}, true
+	}
+	if u.CallbackQuery != nil {
+		in := tgUpdateInput{
+			text:       u.CallbackQuery.Data,
+			callbackID: u.CallbackQuery.ID,
+			callback:   u.CallbackQuery,
+		}
+		if u.CallbackQuery.Message != nil {
+			in.chatID = u.CallbackQuery.Message.Chat.ID
+			in.threadID = u.CallbackQuery.Message.MessageThreadID
+		} else {
+			in.chatID = u.CallbackQuery.From.ID
+		}
+		return in, true
+	}
+	return tgUpdateInput{}, false
+}
+
+func (tn *TelegramNotifier) ackCallback(ctx context.Context, callbackID, text string) {
+	if callbackID == "" {
+		return
+	}
+	ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = tn.answerCallbackQuery(ackCtx, callbackID, text)
+	ackCancel()
+}
+
+func (tn *TelegramNotifier) deleteMessageAsync(ctx context.Context, msgID int64, warnOnErr bool) {
+	if msgID <= 0 {
+		return
+	}
+	tn.deleteWg.Add(1)
+	go func() {
+		defer tn.deleteWg.Done()
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := tn.DeleteMessages(delCtx, []int64{msgID}); err != nil && warnOnErr {
+			slog.Warn("Failed to delete Telegram user command message", "msg_id", msgID, "error", err)
+			devLog("Failed to delete Telegram user command message", "error", err)
+		}
+	}()
+}
+
+func (tn *TelegramNotifier) isAuthorizedChat(rawChatID int64) bool {
+	if tn.chatIDInt != 0 {
+		return rawChatID == tn.chatIDInt
+	}
+	return strconv.FormatInt(rawChatID, 10) == tn.chatID
+}
+
+func (tn *TelegramNotifier) authorizeAndRouteUpdate(ctx context.Context, in tgUpdateInput) (string, int64, bool) {
+	if !tn.isAuthorizedChat(in.chatID) {
+		now := time.Now()
+		tn.unauthMu.Lock()
+		shouldLog := tn.lastUnauthLog.IsZero() || now.Sub(tn.lastUnauthLog) >= 5*time.Second
+		if shouldLog {
+			tn.lastUnauthLog = now
+		}
+		tn.unauthMu.Unlock()
+		if shouldLog {
+			slog.Warn("Ignoring Telegram command from unauthorized chat", "chat_id", in.chatID)
+		}
+		devLog("Telegram message from unauthorized chat", "chat_id", in.chatID, "text", in.text)
+		return "", 0, false
+	}
+
+	cmd := parseCommand(in.text)
+	if cmd == "" {
+		tn.ackCallback(ctx, in.callbackID, "")
+		return "", 0, false
+	}
+
+	if tn.notifThreadID != 0 && in.threadID == tn.notifThreadID {
+		slog.Debug("Ignoring Telegram command in notification topic", "cmd", cmd, "thread_id", in.threadID)
+		devLog("Telegram command in notification topic", "cmd", cmd, "thread_id", in.threadID)
+		tn.ackCallback(ctx, in.callbackID, "⚠️ Perintah tidak dapat digunakan di topik notifikasi.")
+		return "", 0, false
+	}
+
+	if tn.commandThreadID != 0 && in.threadID != tn.commandThreadID {
+		slog.Debug("Ignoring Telegram command outside command topic", "cmd", cmd, "thread_id", in.threadID, "expected", tn.commandThreadID)
+		devLog("Telegram command outside command topic", "cmd", cmd, "thread_id", in.threadID, "expected", tn.commandThreadID)
+		tn.ackCallback(ctx, in.callbackID, "⚠️ Perintah hanya dapat digunakan di topik perintah.")
+		return "", 0, false
+	}
+
+	targetThreadID := in.threadID
+	if targetThreadID == 0 && tn.commandThreadID != 0 {
+		targetThreadID = tn.commandThreadID
+	}
+
+	if tn.rateLimiter != nil {
+		allowed, warnAllowed := tn.rateLimiter.Allow(time.Now(), 5*time.Second)
+		if !allowed {
+			slog.Warn("Telegram command rate limited", "cmd", cmd)
+			devLog("Telegram command rate limited", "chat_id", in.chatID, "cmd", cmd)
+			if in.callbackID != "" {
+				warnMsg := ""
+				if warnAllowed {
+					warnMsg = "⏳ Terlalu banyak perintah. Harap tunggu."
+				}
+				tn.ackCallback(ctx, in.callbackID, warnMsg)
+			} else if warnAllowed {
+				_ = tn.SendSilentMessageToThread(ctx, "⏳ <b>Terlalu banyak perintah.</b> Harap tunggu beberapa detik.", targetThreadID)
+			}
+			tn.deleteMessageAsync(ctx, in.userMsgID, false)
+			return "", 0, false
+		}
+	}
+
+	tn.ackCallback(ctx, in.callbackID, "")
+	tn.deleteMessageAsync(ctx, in.userMsgID, true)
+	return cmd, targetThreadID, true
+}
+
+func (tn *TelegramNotifier) deliverCommandReply(ctx context.Context, cmd string, cb *tgCallbackQuery, targetThreadID int64, reply string) error {
+	if reply == "" {
+		return nil
+	}
+
+	tn.markupMu.RLock()
+	markup := tn.replyMarkup
+	tn.markupMu.RUnlock()
+
+	var toDelete []int64
+
+	tn.activeMu.Lock()
+	prevActiveID := tn.activeMsgID
+	prevExtraIDs := tn.extraMsgIDs
+	targetEditID := prevActiveID
+	if cb != nil && cb.Message != nil {
+		targetEditID = cb.Message.MessageID
+	}
+	tn.activeMu.Unlock()
+
+	chunks := splitMessage(reply, maxTelegramMessageLen)
+	edited := false
+	var sendErr error
+
+	if targetEditID > 0 && len(chunks) > 0 {
+		if editErr := tn.EditMessageText(ctx, targetEditID, chunks[0], markup); editErr == nil {
+			edited = true
+			toDelete = append(toDelete, prevExtraIDs...)
+			if prevActiveID > 0 && prevActiveID != targetEditID {
+				toDelete = append(toDelete, prevActiveID)
+			}
+
+			var newExtra []int64
+			for _, chunk := range chunks[1:] {
+				mid, err := tn.sendSingleMessage(ctx, chunk, nil, targetThreadID, false)
+				if err != nil {
+					sendErr = err
+					break
+				}
+				if mid > 0 {
+					newExtra = append(newExtra, mid)
+				}
+			}
+
+			tn.activeMu.Lock()
+			tn.activeMsgID = targetEditID
+			tn.extraMsgIDs = newExtra
+			tn.activeMu.Unlock()
+		} else {
+			slog.Warn("Failed to edit Telegram message, falling back to send", "msg_id", targetEditID, "error", editErr)
+		}
+	}
+
+	if !edited {
+		var newIDs []int64
+		newIDs, sendErr = tn.SendMessageIDsWithMarkupToThread(ctx, reply, markup, targetThreadID)
+		if sendErr != nil {
+			slog.Error("Failed to reply to Telegram command", "cmd", cmd, "error", sendErr)
+		} else if len(newIDs) > 0 {
+			if prevActiveID > 0 {
+				toDelete = append(toDelete, prevActiveID)
+			}
+			if targetEditID > 0 && targetEditID != prevActiveID {
+				toDelete = append(toDelete, targetEditID)
+			}
+			toDelete = append(toDelete, prevExtraIDs...)
+
+			tn.activeMu.Lock()
+			tn.activeMsgID = newIDs[0]
+			if len(newIDs) > 1 {
+				tn.extraMsgIDs = append([]int64(nil), newIDs[1:]...)
+			} else {
+				tn.extraMsgIDs = nil
+			}
+			tn.activeMu.Unlock()
+		}
+	}
+
+	if len(toDelete) > 0 {
+		tn.deleteWg.Add(1)
+		go func(ids []int64) {
+			defer tn.deleteWg.Done()
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := tn.DeleteMessages(delCtx, ids); err != nil {
+				slog.Warn("Failed to delete previous Telegram messages", "count", len(ids), "error", err)
+				devLog("Failed to delete previous Telegram messages", "error", err)
+			}
+		}(toDelete)
+	}
+
+	if tn.isDirectChat() {
+		tn.maybePinActiveMessage(ctx)
+	}
+
+	return sendErr
+}
+
+func (tn *TelegramNotifier) maybePinActiveMessage(ctx context.Context) {
+	tn.activeMu.Lock()
+	curActive := tn.activeMsgID
+	needsPin := curActive > 0 && curActive != tn.pinnedMsgID && tn.pinFailures < maxPinFailures
+	if needsPin {
+		tn.pinnedMsgID = curActive
+	}
+	tn.activeMu.Unlock()
+
+	if !needsPin {
+		return
+	}
+
+	tn.deleteWg.Add(1)
+	go func(mid int64) {
+		defer tn.deleteWg.Done()
+		pinCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := tn.PinChatMessage(pinCtx, mid); err != nil {
+			slog.Warn("Failed to pin Telegram message", "msg_id", mid, "error", err)
+			devLog("Failed to pin Telegram message", "msg_id", mid, "error", err)
+			tn.activeMu.Lock()
+			if tn.pinnedMsgID == mid {
+				tn.pinnedMsgID = 0
+			}
+			tn.pinFailures++
+			if tn.pinFailures >= maxPinFailures {
+				slog.Warn("Disabling Telegram message pinning: consecutive failures reached threshold", "threshold", maxPinFailures)
+			}
+			tn.activeMu.Unlock()
+		} else {
+			tn.activeMu.Lock()
+			tn.pinFailures = 0
+			tn.activeMu.Unlock()
+		}
+	}(curActive)
+}
+
+func (tn *TelegramNotifier) PollOnce(ctx context.Context, offset int64, handler func(ctx context.Context, cmd string) string) (int64, error) {
+	if tn.token == "" || tn.chatID == "" {
+		return offset, nil
+	}
+
+	updates, err := tn.fetchUpdates(ctx, offset)
+	if err != nil {
+		return offset, err
 	}
 
 	nextOffset := offset
-	for _, u := range updatesResp.Result {
+	for _, u := range updates {
 		if u.UpdateID >= nextOffset {
 			nextOffset = u.UpdateID + 1
 		}
 
-		var (
-			rawChatID   int64
-			rawThreadID int64
-			rawText     string
-			userMsgID   int64
-			callbackID  string
-		)
-
-		if u.Message != nil {
-			rawChatID = u.Message.Chat.ID
-			rawThreadID = u.Message.MessageThreadID
-			rawText = u.Message.Text
-			userMsgID = u.Message.MessageID
-		} else if u.CallbackQuery != nil {
-			if u.CallbackQuery.Message != nil {
-				rawChatID = u.CallbackQuery.Message.Chat.ID
-				rawThreadID = u.CallbackQuery.Message.MessageThreadID
-			} else {
-				rawChatID = u.CallbackQuery.From.ID
-			}
-			rawText = u.CallbackQuery.Data
-			callbackID = u.CallbackQuery.ID
-		} else {
+		in, ok := extractUpdateInput(u)
+		if !ok {
 			continue
 		}
 
-		if (tn.chatIDInt != 0 && rawChatID != tn.chatIDInt) || (tn.chatIDInt == 0 && strconv.FormatInt(rawChatID, 10) != tn.chatID) {
-			now := time.Now()
-			tn.unauthMu.Lock()
-			shouldLog := tn.lastUnauthLog.IsZero() || now.Sub(tn.lastUnauthLog) >= 5*time.Second
-			if shouldLog {
-				tn.lastUnauthLog = now
-			}
-			tn.unauthMu.Unlock()
-			if shouldLog {
-				slog.Warn("Ignoring Telegram command from unauthorized chat", "chat_id", rawChatID)
-			}
-			devLog("Telegram message from unauthorized chat", "chat_id", rawChatID, "text", rawText)
+		cmd, targetThreadID, allowed := tn.authorizeAndRouteUpdate(ctx, in)
+		if !allowed {
 			continue
-		}
-
-		cmd := parseCommand(rawText)
-		if cmd == "" {
-			if callbackID != "" {
-				ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = tn.answerCallbackQuery(ackCtx, callbackID, "")
-				ackCancel()
-			}
-			continue
-		}
-
-		if tn.notifThreadID != 0 && rawThreadID == tn.notifThreadID {
-			slog.Debug("Ignoring Telegram command in notification topic", "cmd", cmd, "thread_id", rawThreadID)
-			devLog("Telegram command in notification topic", "cmd", cmd, "thread_id", rawThreadID)
-			if callbackID != "" {
-				ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = tn.answerCallbackQuery(ackCtx, callbackID, "⚠️ Perintah tidak dapat digunakan di topik notifikasi.")
-				ackCancel()
-			}
-			continue
-		}
-
-		if tn.commandThreadID != 0 && rawThreadID != tn.commandThreadID {
-			slog.Debug("Ignoring Telegram command outside command topic", "cmd", cmd, "thread_id", rawThreadID, "expected", tn.commandThreadID)
-			devLog("Telegram command outside command topic", "cmd", cmd, "thread_id", rawThreadID, "expected", tn.commandThreadID)
-			if callbackID != "" {
-				ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = tn.answerCallbackQuery(ackCtx, callbackID, "⚠️ Perintah hanya dapat digunakan di topik perintah.")
-				ackCancel()
-			}
-			continue
-		}
-
-		targetThreadID := rawThreadID
-		if targetThreadID == 0 && tn.commandThreadID != 0 {
-			targetThreadID = tn.commandThreadID
-		}
-
-		if tn.rateLimiter != nil {
-			allowed, warnAllowed := tn.rateLimiter.Allow(time.Now(), 5*time.Second)
-			if !allowed {
-				slog.Warn("Telegram command rate limited", "cmd", cmd)
-				devLog("Telegram command rate limited", "chat_id", rawChatID, "cmd", cmd)
-				if callbackID != "" {
-					ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					if warnAllowed {
-						_ = tn.answerCallbackQuery(ackCtx, callbackID, "⏳ Terlalu banyak perintah. Harap tunggu.")
-					} else {
-						_ = tn.answerCallbackQuery(ackCtx, callbackID, "")
-					}
-					ackCancel()
-				} else if warnAllowed {
-					_ = tn.SendSilentMessageToThread(ctx, "⏳ <b>Terlalu banyak perintah.</b> Harap tunggu beberapa detik.", targetThreadID)
-				}
-				if userMsgID > 0 {
-					tn.deleteWg.Add(1)
-					go func(mid int64) {
-						defer tn.deleteWg.Done()
-						delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-						defer cancel()
-						_ = tn.DeleteMessages(delCtx, []int64{mid})
-					}(userMsgID)
-				}
-				continue
-			}
-		}
-
-		if callbackID != "" {
-			ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = tn.answerCallbackQuery(ackCtx, callbackID, "")
-			ackCancel()
-		}
-
-		if userMsgID > 0 {
-			tn.deleteWg.Add(1)
-			go func(mid int64) {
-				defer tn.deleteWg.Done()
-				delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				defer cancel()
-				if err := tn.DeleteMessages(delCtx, []int64{mid}); err != nil {
-					slog.Warn("Failed to delete Telegram user command message", "msg_id", mid, "error", err)
-					devLog("Failed to delete Telegram user command message", "error", err)
-				}
-			}(userMsgID)
 		}
 
 		cmdStart := time.Now()
 		cmdCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-
 		reply := handler(cmdCtx, cmd)
 		cancel()
-		var sendErr error
-		if reply != "" {
-			tn.markupMu.RLock()
-			markup := tn.replyMarkup
-			tn.markupMu.RUnlock()
 
-			var toDelete []int64
-
-			tn.activeMu.Lock()
-			prevActiveID := tn.activeMsgID
-			prevExtraIDs := tn.extraMsgIDs
-			targetEditID := prevActiveID
-			if u.CallbackQuery != nil && u.CallbackQuery.Message != nil {
-				targetEditID = u.CallbackQuery.Message.MessageID
-			}
-			tn.activeMu.Unlock()
-
-			chunks := splitMessage(reply, maxTelegramMessageLen)
-			edited := false
-
-			if targetEditID > 0 && len(chunks) > 0 {
-				editErr := tn.EditMessageText(ctx, targetEditID, chunks[0], markup)
-				if editErr == nil {
-					edited = true
-					toDelete = append(toDelete, prevExtraIDs...)
-					if prevActiveID > 0 && prevActiveID != targetEditID {
-						toDelete = append(toDelete, prevActiveID)
-					}
-
-					var newExtra []int64
-					if len(chunks) > 1 {
-						for _, chunk := range chunks[1:] {
-							mid, err := tn.sendSingleMessage(ctx, chunk, nil, targetThreadID, false)
-							if err != nil {
-								sendErr = err
-								break
-							}
-							if mid > 0 {
-								newExtra = append(newExtra, mid)
-							}
-						}
-					}
-
-					tn.activeMu.Lock()
-					tn.activeMsgID = targetEditID
-					tn.extraMsgIDs = newExtra
-					tn.activeMu.Unlock()
-				} else {
-					slog.Warn("Failed to edit Telegram message, falling back to send", "msg_id", targetEditID, "error", editErr)
-				}
-			}
-
-			if !edited {
-				var newIDs []int64
-				newIDs, sendErr = tn.SendMessageIDsWithMarkupToThread(ctx, reply, markup, targetThreadID)
-				if sendErr != nil {
-					slog.Error("Failed to reply to Telegram command", "cmd", cmd, "error", sendErr)
-				} else if len(newIDs) > 0 {
-					if prevActiveID > 0 {
-						toDelete = append(toDelete, prevActiveID)
-					}
-					if targetEditID > 0 && targetEditID != prevActiveID {
-						toDelete = append(toDelete, targetEditID)
-					}
-					toDelete = append(toDelete, prevExtraIDs...)
-
-					tn.activeMu.Lock()
-					tn.activeMsgID = newIDs[0]
-					if len(newIDs) > 1 {
-						tn.extraMsgIDs = append([]int64(nil), newIDs[1:]...)
-					} else {
-						tn.extraMsgIDs = nil
-					}
-					tn.activeMu.Unlock()
-				}
-			}
-
-			if len(toDelete) > 0 {
-				tn.deleteWg.Add(1)
-				go func(ids []int64) {
-					defer tn.deleteWg.Done()
-					delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-					defer cancel()
-					if err := tn.DeleteMessages(delCtx, ids); err != nil {
-						slog.Warn("Failed to delete previous Telegram messages", "count", len(ids), "error", err)
-						devLog("Failed to delete previous Telegram messages", "error", err)
-					}
-				}(toDelete)
-			}
-
-			if tn.isDirectChat() {
-				tn.activeMu.Lock()
-				curActive := tn.activeMsgID
-				needsPin := curActive > 0 && curActive != tn.pinnedMsgID && tn.pinFailures < maxPinFailures
-				if needsPin {
-					tn.pinnedMsgID = curActive
-				}
-				tn.activeMu.Unlock()
-
-				if needsPin {
-					tn.deleteWg.Add(1)
-					go func(mid int64) {
-						defer tn.deleteWg.Done()
-						pinCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-						defer cancel()
-						if err := tn.PinChatMessage(pinCtx, mid); err != nil {
-							slog.Warn("Failed to pin Telegram message", "msg_id", mid, "error", err)
-							devLog("Failed to pin Telegram message", "msg_id", mid, "error", err)
-							tn.activeMu.Lock()
-							if tn.pinnedMsgID == mid {
-								tn.pinnedMsgID = 0
-							}
-							tn.pinFailures++
-							if tn.pinFailures >= maxPinFailures {
-								slog.Warn("Disabling Telegram message pinning: consecutive failures reached threshold", "threshold", maxPinFailures)
-							}
-							tn.activeMu.Unlock()
-						} else {
-							tn.activeMu.Lock()
-							tn.pinFailures = 0
-							tn.activeMu.Unlock()
-						}
-					}(curActive)
-				}
-			}
-		}
-
-		devLogTelegramCommand(rawChatID, cmd, rawText, time.Since(cmdStart), len(reply), sendErr)
+		sendErr := tn.deliverCommandReply(ctx, cmd, in.callback, targetThreadID, reply)
+		devLogTelegramCommand(in.chatID, cmd, in.text, time.Since(cmdStart), len(reply), sendErr)
 	}
 
 	return nextOffset, nil
